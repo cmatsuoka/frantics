@@ -38,7 +38,9 @@ mod tests {
     use crate::chunk::{self, Chunk};
     use crate::ini::{self, Ini};
     use crate::vin;
+    use crate::wave;
     use crate::lzw;
+    use crate::Error;
     use crate::pal::Palette;
     use crate::scr::Scr;
 
@@ -175,6 +177,50 @@ mod tests {
         assert!(vin::matches(&lines[8], b"FISHING.ADS"));
         assert!(vin::matches(&lines[0], b"intro.scr"));
         assert!(!vin::matches(&lines[0], b"johncast.pal"));
+    }
+
+    #[test]
+    fn wave_reader_parses_pcm_layout() {
+        let riff = synthetic_pcm_wave(&[12, 34, 56, 78, 90]);
+        let wave = wave::parse(&riff).unwrap();
+        assert!(wave::is_pcm(&wave));
+        assert_eq!((wave.format_tag, wave.channels, wave.sample_rate), (1, 1, 11025));
+        assert_eq!(wave.bits_per_sample, 8);
+        assert_eq!(wave.data, vec![12, 34, 56, 78, 90]);
+        assert_eq!(
+            wave::parse(b"RIFX....").err(),
+            Some(Error::InvalidMagic)
+        );
+        let bytes = b"RIFF".to_vec();
+        let mut no_fmt = bytes.clone();
+        no_fmt.extend_from_slice(&8u32.to_le_bytes());
+        no_fmt.extend_from_slice(b"WAVE");
+        assert!(wave::parse(&no_fmt).is_err());
+        // Truncated after the full layout still yields a parsed header.
+        let truncated = &riff[..riff.len() - 2];
+        assert!(wave::parse(truncated).is_ok());
+    }
+
+    fn synthetic_pcm_wave(samples: &[u8]) -> Vec<u8> {
+        let mut fmt = b"fmt ".to_vec();
+        fmt.extend_from_slice(&16u32.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&11025u32.to_le_bytes());
+        fmt.extend_from_slice(&11025u32.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&8u16.to_le_bytes());
+        let mut data = b"data".to_vec();
+        data.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        data.extend_from_slice(samples);
+        let body_len = 12 + fmt.len() + data.len();
+        let mut bytes = Vec::with_capacity(8 + body_len);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(body_len as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(&fmt);
+        bytes.extend_from_slice(&data);
+        bytes
     }
 
     #[test]
