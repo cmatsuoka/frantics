@@ -37,6 +37,7 @@ mod tests {
     use crate::bmp::{BitmapSet, OVERLAY_RECORDS};
     use crate::chunk::{self, Chunk};
     use crate::ini::{self, Ini};
+    use crate::vin;
     use crate::lzw;
     use crate::pal::Palette;
     use crate::scr::Scr;
@@ -151,6 +152,29 @@ mod tests {
         assert_eq!(other, Ini::default());
         // Unterminated section headers never activate the known section.
         assert_eq!(ini::parse(b"[Oops\r\nBackground=0\r\n").unwrap(), Ini::default());
+    }
+
+    #[test]
+    fn vin_corpus_lists_the_shipped_patterns() {
+        let (archive, _, _) = corpus_archive();
+        let record = archive.get("FILES.VIN").unwrap();
+        let lines = vin::parse(&record.payload).unwrap();
+        let expected = [
+            b"intro.scr" as &[u8],
+            b"johncast.pal",
+            b"johnwalk.bmp",
+            b"ocean*.scr",
+            b"night*.scr",
+            b"backgrnd.bmp",
+            b"clouds.bmp",
+            b"holiday.bmp",
+            b"*.ads",
+        ];
+        assert_eq!(lines, expected.to_vec());
+        assert!(vin::matches(&lines[3], b"OCEAN02.SCR"));
+        assert!(vin::matches(&lines[8], b"FISHING.ADS"));
+        assert!(vin::matches(&lines[0], b"intro.scr"));
+        assert!(!vin::matches(&lines[0], b"johncast.pal"));
     }
 
     #[test]
