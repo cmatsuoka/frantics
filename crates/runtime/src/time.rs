@@ -2,3 +2,255 @@ pub const TIMER_PERIOD_MS: u32 = 50;
 pub const QUANTUM_MS: u32 = 4;
 pub const MASTER_PERIOD_MS: u32 = 16;
 pub const ACTOR_SLOTS: usize = 5;
+pub const CLOCK_RATE_KNOB: u32 = 13;
+
+pub const WIPE_GATE_RELOAD: u8 = 4;
+pub const WATER_STEP_RELOAD: u8 = 10;
+pub const PROP_PHASE_RELOAD: u8 = 4;
+
+pub trait ActorSink {
+    fn fire(&mut self, slot: usize);
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Actor {
+    period: u32,
+    due: u32,
+    active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Clock {
+    now: u32,
+    frame_clock: u32,
+    resync: bool,
+    quantum: u32,
+    actors: [Actor; ACTOR_SLOTS],
+}
+
+impl Clock {
+    pub fn new(now: u32) -> Self {
+        Self {
+            now,
+            frame_clock: now,
+            resync: true,
+            quantum: 1000 / (CLOCK_RATE_KNOB * 18),
+            actors: [Actor {
+                period: 0,
+                due: 0,
+                active: false,
+            }; ACTOR_SLOTS],
+        }
+    }
+
+    pub fn now(&self) -> u32 {
+        self.now
+    }
+
+    pub fn frame_clock(&self) -> u32 {
+        self.frame_clock
+    }
+
+    pub const fn quantum(&self) -> u32 {
+        self.quantum
+    }
+
+    pub fn set_actor(&mut self, slot: usize, period_ms: u32) {
+        if slot < ACTOR_SLOTS {
+            self.actors[slot] = Actor {
+                period: period_ms,
+                due: self.now,
+                active: period_ms != 0,
+            };
+        }
+    }
+
+    pub fn clear_actor(&mut self, slot: usize) {
+        if slot < ACTOR_SLOTS {
+            self.actors[slot].active = false;
+        }
+    }
+
+    pub fn advance(&mut self, now: u32, sink: &mut dyn ActorSink) {
+        if self.resync {
+            self.now = now;
+            self.frame_clock = now;
+            for actor in &mut self.actors {
+                if actor.active {
+                    actor.due = now;
+                }
+            }
+            self.resync = false;
+            return;
+        }
+        for slot in 0..ACTOR_SLOTS {
+            let actor = &mut self.actors[slot];
+            if !actor.active {
+                continue;
+            }
+            while actor.due <= now {
+                actor.due = actor.due.wrapping_add(actor.period);
+                sink.fire(slot);
+            }
+        }
+        while self.frame_clock < now {
+            self.frame_clock = self.frame_clock.wrapping_add(self.quantum);
+        }
+        self.now = now;
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Timer {
+    next_due: u32,
+}
+
+impl Timer {
+    pub fn start(now: u32) -> Self {
+        Self {
+            next_due: now.wrapping_add(TIMER_PERIOD_MS),
+        }
+    }
+
+    pub fn poll(&mut self, now: u32) -> u32 {
+        let mut count = 0;
+        while self.next_due <= now {
+            self.next_due = self.next_due.wrapping_add(TIMER_PERIOD_MS);
+            count += 1;
+        }
+        count
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Master {
+    pub frame_counter: u32,
+    pub wipe_gate: u8,
+    pub cooldown: u16,
+    pub prop_phase: u8,
+    pub water_step: u8,
+    pub dead: u8,
+}
+
+impl Master {
+    pub fn fire(&mut self) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        if self.wipe_gate != 0 {
+            self.wipe_gate -= 1;
+        }
+        if self.cooldown != 0 {
+            self.cooldown -= 1;
+        }
+        if self.prop_phase != 0 {
+            self.prop_phase -= 1;
+        }
+        if self.water_step != 0 {
+            self.water_step -= 1;
+        }
+        if self.dead != 0 {
+            self.dead -= 1;
+        }
+    }
+
+    pub fn request_wipe(&mut self) {
+        self.wipe_gate = WIPE_GATE_RELOAD;
+    }
+
+    pub fn reload_water(&mut self) {
+        self.water_step = WATER_STEP_RELOAD;
+    }
+
+    pub fn reload_prop_phase(&mut self) {
+        self.prop_phase = PROP_PHASE_RELOAD;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Trace {
+        firings: alloc::vec::Vec<(usize, u32)>,
+        time: u32,
+    }
+
+    impl ActorSink for Trace {
+        fn fire(&mut self, slot: usize) {
+            self.firings.push((slot, self.time));
+        }
+    }
+
+    fn run(clock: &mut Clock, trace: &mut Trace, now: u32) {
+        trace.time = now;
+        clock.advance(now, trace);
+    }
+
+    #[test]
+    fn resync_holds_the_first_step() {
+        let mut clock = Clock::new(1000);
+        clock.set_actor(0, MASTER_PERIOD_MS);
+        clock.set_actor(1, TIMER_PERIOD_MS);
+        let mut trace = Trace::default();
+        run(&mut clock, &mut trace, 1000);
+        assert!(trace.firings.is_empty());
+        run(&mut clock, &mut trace, 1050);
+        // Period-16 actor catches up from the stamped due of 1000:
+        // 1000, 1016, 1032, 1048. The 50 ms actor fires at 1000 and 1050.
+        assert_eq!(trace.firings.len(), 6);
+        assert_eq!(
+            trace.firings.iter().map(|fire| fire.0).collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![0, 0, 0, 0, 1, 1]
+        );
+    }
+
+    #[test]
+    fn actor_catch_up_never_skips_a_firing() {
+        let mut clock = Clock::new(0);
+        clock.set_actor(2, 10);
+        let mut trace = Trace::default();
+        run(&mut clock, &mut trace, 0);
+        trace.firings.clear();
+        run(&mut clock, &mut trace, 25);
+        assert_eq!(trace.firings.len(), 3);
+        assert!(trace.firings.iter().all(|fire| fire.0 == 2));
+    }
+
+    #[test]
+    fn frame_clock_advances_by_quantum() {
+        let mut clock = Clock::new(0);
+        let mut trace = Trace::default();
+        run(&mut clock, &mut trace, 0);
+        run(&mut clock, &mut trace, 25);
+        assert_eq!(clock.quantum(), 4);
+        assert_eq!(clock.frame_clock(), 28);
+        assert_eq!(clock.now(), 25);
+    }
+
+    #[test]
+    fn timer_counts_fifty_ms_slots() {
+        let mut timer = Timer::start(100);
+        assert_eq!(timer.poll(149), 0);
+        assert_eq!(timer.poll(150), 1);
+        assert_eq!(timer.poll(200), 1);
+        assert_eq!(timer.poll(400), 4);
+    }
+
+    #[test]
+    fn master_countdowns_floor_at_zero() {
+        let mut master = Master::default();
+        master.request_wipe();
+        master.cooldown = 2;
+        master.dead = 1;
+        for _ in 0..6 {
+            master.fire();
+        }
+        assert_eq!(master.frame_counter, 6);
+        assert_eq!(master.wipe_gate, 0);
+        assert_eq!(master.cooldown, 0);
+        assert_eq!(master.dead, 0);
+        master.reload_water();
+        master.fire();
+        assert_eq!(master.water_step, WATER_STEP_RELOAD - 1);
+    }
+}
