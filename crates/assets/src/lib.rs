@@ -36,6 +36,7 @@ mod tests {
     use crate::archive::Archive;
     use crate::bmp::{BitmapSet, OVERLAY_RECORDS};
     use crate::chunk::{self, Chunk};
+    use crate::ini::{self, Ini};
     use crate::lzw;
     use crate::pal::Palette;
     use crate::scr::Scr;
@@ -119,6 +120,37 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 116);
+    }
+
+    #[test]
+    fn ini_corpus_reads_shipped_values() {
+        let text = corpus::read("SCRANTIC.INI");
+        let ini = ini::parse(&text).unwrap();
+        assert_eq!(ini.source_dir.as_deref(), Some("C:\\"));
+        assert_eq!(ini.background, Some(1));
+        assert_eq!(ini.clouds, Some(1));
+        assert_eq!(ini.waves, Some(1));
+        assert_eq!(ini.sounds, Some(1));
+        assert_eq!(ini.password.as_deref(), Some(""));
+        assert_eq!(ini.num_days, Some(1));
+        assert_eq!(ini.introduction, Some(1));
+        assert_eq!(ini.current_year, Some(2021));
+        assert_eq!(ini.current_month, Some(5));
+        assert_eq!(ini.current_day, Some(10));
+        assert_eq!(ini.start_time, Some(900));
+    }
+
+    #[test]
+    fn ini_missing_keys_leave_defaults_and_parse_integers() {
+        let text = b"[ScreenSaver.ScreenAntics]\r\nStartTime= 0300\r\nSounds=-2junk\r\n; comment\r\n\r\n";
+        let ini = ini::parse(text).unwrap();
+        assert_eq!(ini.background, None);
+        assert_eq!(ini.start_time, Some(300));
+        assert_eq!(ini.sounds, Some(-2));
+        let other = ini::parse(b"[SomeOther]\r\nBackground=0\r\n").unwrap();
+        assert_eq!(other, Ini::default());
+        // Unterminated section headers never activate the known section.
+        assert_eq!(ini::parse(b"[Oops\r\nBackground=0\r\n").unwrap(), Ini::default());
     }
 
     #[test]
