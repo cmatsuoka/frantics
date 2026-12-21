@@ -34,6 +34,7 @@ mod tests {
     use super::corpus;
 
     use crate::archive::Archive;
+    use crate::bmp::{BitmapSet, OVERLAY_RECORDS};
     use crate::chunk::{self, Chunk};
     use crate::lzw;
     use crate::pal::Palette;
@@ -97,6 +98,27 @@ mod tests {
             assert_eq!(&encoded, stream);
             assert_eq!(lzw::decode_stream(&encoded).unwrap(), decoded);
         }
+    }
+
+    #[test]
+    fn bmp_corpus_parses_all_records() {
+        let (archive, _, _) = corpus_archive();
+        let mut count = 0;
+        for record in &archive.records {
+            if !record.name.ends_with(".BMP") {
+                continue;
+            }
+            let set = BitmapSet::parse(&record.payload).unwrap();
+            assert!(!set.frames.is_empty());
+            for frame in &set.frames {
+                assert!(frame.width % 2 == 0);
+                assert!(frame.pixels.iter().all(|&pixel| pixel < 16));
+            }
+            let has_overlay = OVERLAY_RECORDS.contains(&record.name.as_str());
+            assert_eq!(set.overlay.is_some(), has_overlay);
+            count += 1;
+        }
+        assert_eq!(count, 116);
     }
 
     #[test]

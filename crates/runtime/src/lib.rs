@@ -41,6 +41,7 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
     use antics_assets::archive::Archive;
+    use antics_assets::bmp::BitmapSet;
     use antics_assets::pal::Palette;
     use antics_assets::scr::Scr;
 
@@ -125,6 +126,49 @@ mod tests {
             visual::write_bmp("m1a", &alloc::format!("{stem}_480"), &composed).unwrap();
             visual::write_ppm("m1a", &alloc::format!("{stem}_480"), &composed).unwrap();
         }
+    }
+
+    #[test]
+    fn bitmap_visual_gate() {
+        let archive = load_archive();
+        let pal_record = archive.get("JOHNCAST.PAL").unwrap();
+        let palette = Palette::parse(&pal_record.payload).unwrap().rgb16();
+        for name in ["TRUNK.BMP", "BACKGRND.BMP", "MJJOG2.BMP"] {
+            let record = archive.get(name).unwrap();
+            let set = BitmapSet::parse(&record.payload).unwrap();
+            let stem = name.trim_end_matches(".BMP").to_ascii_lowercase();
+            for (index, frame) in set.frames.iter().take(6).enumerate() {
+                let image = visual::Image {
+                    width: frame.width as u32,
+                    height: frame.height as u32,
+                    pixels: &frame.pixels,
+                    palette: &palette,
+                };
+                let label = alloc::format!("{stem}-frame{index}");
+                let bmp = visual::write_bmp("m1b", &label, &image).unwrap();
+                assert_eq!(visual::read(&bmp).unwrap(), visual::encode_bmp(&image).unwrap());
+                visual::write_ppm("m1b", &label, &image).unwrap();
+            }
+        }
+        let record = archive.get("MJJOG2.BMP").unwrap();
+        let set = BitmapSet::parse(&record.payload).unwrap();
+        assert_eq!(set.frames.len(), 24);
+        for (index, frame) in set.frames.iter().take(6).enumerate() {
+            let name = alloc::format!("mjjog2-frame{index}");
+            let image = visual::Image {
+                width: frame.width as u32,
+                height: frame.height as u32,
+                pixels: &frame.pixels,
+                palette: &palette,
+            };
+            visual::write_bmp("m1b", &name, &image).unwrap();
+            visual::write_ppm("m1b", &name, &image).unwrap();
+        }
+        let mut indices = [false; 16];
+        for pixel in &set.frames[0].pixels {
+            indices[*pixel as usize] = true;
+        }
+        assert!(indices.iter().filter(|&&used| used).count() > 1);
     }
 
     #[test]
