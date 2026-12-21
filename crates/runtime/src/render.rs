@@ -183,6 +183,277 @@ pub fn blit_sprite(
     Some(clipped)
 }
 
+pub const BUCKET_SLOTS: usize = 20;
+pub const MODE_PRESENT: u8 = 1;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BufferId {
+    Shown = 0,
+    Compose = 1,
+    Background = 2,
+}
+
+impl BufferId {
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+pub const DEFAULT_FLUSH_ORDER: [(BufferId, BufferId); 3] = [
+    (BufferId::Background, BufferId::Shown),
+    (BufferId::Shown, BufferId::Compose),
+    (BufferId::Background, BufferId::Compose),
+];
+
+#[derive(Clone, Debug)]
+pub struct SceneBuffers {
+    pub width: i32,
+    pub height: i32,
+    planes: [alloc::vec::Vec<u8>; 3],
+}
+
+impl SceneBuffers {
+    pub fn new(width: i32, height: i32) -> Self {
+        let len = width.max(0) as usize * height.max(0) as usize;
+        Self {
+            width,
+            height,
+            planes: [
+                alloc::vec![0; len],
+                alloc::vec![0; len],
+                alloc::vec![0; len],
+            ],
+        }
+    }
+
+    pub fn get(&self, id: BufferId) -> &[u8] {
+        &self.planes[id.index()]
+    }
+
+    pub fn get_mut(&mut self, id: BufferId) -> &mut [u8] {
+        &mut self.planes[id.index()]
+    }
+
+    pub fn clear_all(&mut self, color: u8) {
+        for plane in &mut self.planes {
+            clear(plane, color);
+        }
+    }
+
+    pub fn copy(&mut self, source: BufferId, dest: BufferId, rect: Rect) {
+        if source == dest {
+            return;
+        }
+        let width = self.width;
+        let source = source.index();
+        let dest = dest.index();
+        if source < dest {
+            let (low, high) = self.planes.split_at_mut(dest);
+            copy_buffer(&low[source], &mut high[0], width, rect);
+        } else {
+            let (low, high) = self.planes.split_at_mut(source);
+            copy_buffer(&high[0], &mut low[dest], width, rect);
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DrawOp {
+    pub rect: Rect,
+    pub source: BufferId,
+    pub dest: BufferId,
+    pub mode: u8,
+}
+
+#[derive(Clone, Debug)]
+struct Bucket {
+    source: BufferId,
+    dest: BufferId,
+    delay: u8,
+    ops: alloc::vec::Vec<DrawOp>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DrawQueue {
+    buckets: [Option<Bucket>; BUCKET_SLOTS],
+}
+
+impl Default for DrawQueue {
+    fn default() -> Self {
+        Self {
+            buckets: core::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl DrawQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn queue(&mut self, op: DrawOp, delay: u8) -> Result<(), crate::error::Error> {
+        if op.mode != MODE_PRESENT {
+            return Err(crate::error::Error::Unsupported);
+        }
+        if op.rect.is_empty() {
+            return Ok(());
+        }
+        let index = match self
+            .buckets
+            .iter()
+            .position(|bucket| matches!(bucket, Some(b) if b.source == op.source && b.dest == op.dest && b.delay == delay))
+        {
+            Some(index) => index,
+            None => {
+                let index = self
+                    .buckets
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or(crate::error::Error::BudgetExceeded)?;
+                self.buckets[index] = Some(Bucket {
+                    source: op.source,
+                    dest: op.dest,
+                    delay,
+                    ops: alloc::vec::Vec::new(),
+                });
+                index
+            }
+        };
+        let bucket = self.buckets[index].as_mut().expect("bucket exists");
+        let insert = bucket
+            .ops
+            .iter()
+            .rposition(|queued| intersects(&queued.rect, &op.rect))
+            .map(|position| position + 1)
+            .unwrap_or(bucket.ops.len());
+        bucket.ops.insert(insert, op);
+        Ok(())
+    }
+
+    fn take_ready(&mut self, source: BufferId, dest: BufferId) -> alloc::vec::Vec<DrawOp> {
+        let mut taken = alloc::vec::Vec::new();
+        for bucket in &mut self.buckets {
+            let Some(entry) = bucket else { continue };
+            if entry.source == source && entry.dest == dest && entry.delay == 0 {
+                taken.append(&mut entry.ops);
+            }
+        }
+        self.buckets
+            .iter_mut()
+            .filter(|bucket| matches!(bucket, Some(entry) if entry.ops.is_empty()))
+            .for_each(|bucket| *bucket = None);
+        taken
+    }
+
+    pub fn age(&mut self) {
+        for bucket in self.buckets.iter_mut().flatten() {
+            bucket.delay = bucket.delay.saturating_sub(1);
+        }
+    }
+
+    pub fn overlap(&self, rect: Rect, source: BufferId, dest: BufferId) -> bool {
+        self.buckets.iter().flatten().any(|bucket| {
+            if bucket.source != source || bucket.dest != dest || bucket.delay != 0 {
+                return false;
+            }
+            bucket.ops.iter().any(|op| columns_overlap(&op.rect, &rect))
+        })
+    }
+
+    pub fn pending(&self) -> usize {
+        self.buckets
+            .iter()
+            .flatten()
+            .map(|bucket| bucket.ops.len())
+            .sum()
+    }
+}
+
+fn intersects(a: &Rect, b: &Rect) -> bool {
+    a.intersect(b).is_some()
+}
+
+fn columns_overlap(a: &Rect, b: &Rect) -> bool {
+    if a.is_empty() || b.is_empty() || a.bottom() <= b.y || b.bottom() <= a.y {
+        return false;
+    }
+    let a_left = a.x >> 3;
+    let a_right = (a.right() - 1) >> 3;
+    let b_left = b.x >> 3;
+    let b_right = (b.right() - 1) >> 3;
+    a_left <= b_right && b_left <= a_right
+}
+
+pub struct Render {
+    pub buffers: SceneBuffers,
+    pub clip: Clip,
+    pub queue: DrawQueue,
+}
+
+impl Render {
+    pub fn new(width: i32, height: i32) -> Self {
+        Self {
+            buffers: SceneBuffers::new(width, height),
+            clip: Clip::full(width, height),
+            queue: DrawQueue::new(),
+        }
+    }
+
+    pub fn enqueue(&mut self, op: DrawOp, delay: u8) -> Result<(), crate::error::Error> {
+        let Some(rect) = self.clip.clamp(op.rect, self.buffers.width, self.buffers.height) else {
+            return Ok(());
+        };
+        self.queue.queue(
+            DrawOp {
+                rect,
+                ..op
+            },
+            delay,
+        )
+    }
+
+    pub fn flush(&mut self, order: &[(BufferId, BufferId)], framebuffer: &mut crate::framebuffer::Framebuffer) {
+        for &(source, dest) in order {
+            let ops = self.queue.take_ready(source, dest);
+            for op in ops {
+                if dest == BufferId::Compose {
+                    self.present(source, op.rect, framebuffer);
+                } else {
+                    self.buffers.copy(source, dest, op.rect);
+                }
+            }
+        }
+        self.queue.age();
+    }
+
+    fn present(&self, source: BufferId, rect: Rect, framebuffer: &mut crate::framebuffer::Framebuffer) {
+        let width = self.buffers.width;
+        let fb_width = framebuffer.width as i32;
+        let fb_height = framebuffer.height as i32;
+        let Some(target) = rect.intersect(&Rect::new(0, 0, fb_width, fb_height)) else {
+            return;
+        };
+        let plane = self.buffers.get(source);
+        for y in target.y..target.bottom() {
+            let src_row = y as usize * width as usize;
+            let dst_row = y as usize * fb_width as usize;
+            for x in target.x..target.right() {
+                framebuffer.pixels[dst_row + x as usize] = plane[src_row + x as usize] & PIXEL_MASK;
+            }
+        }
+        framebuffer.mark_dirty(target);
+    }
+}
+
+fn copy_buffer(src: &[u8], dst: &mut [u8], width: i32, rect: Rect) {
+    for y in rect.y..rect.bottom() {
+        let row = y as usize * width as usize;
+        for x in rect.x..rect.right() {
+            dst[row + x as usize] = src[row + x as usize] & PIXEL_MASK;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +541,140 @@ mod tests {
         assert_eq!(dst[1], 3);
         assert_eq!(dst[2], 4);
         assert_eq!(dst[3 * 5], 14);
+    }
+
+    fn op(source: BufferId, dest: BufferId, x: i32, y: i32, w: i32, h: i32) -> DrawOp {
+        DrawOp {
+            rect: Rect::new(x, y, w, h),
+            source,
+            dest,
+            mode: MODE_PRESENT,
+        }
+    }
+
+    #[test]
+    fn queue_rejects_unsupported_modes_and_reports_full() {
+        let mut queue = DrawQueue::new();
+        let mut bad = op(BufferId::Shown, BufferId::Compose, 0, 0, 1, 1);
+        bad.mode = 2;
+        assert_eq!(queue.queue(bad, 0), Err(crate::error::Error::Unsupported));
+        for delay in 0..BUCKET_SLOTS as u8 {
+            queue
+                .queue(op(BufferId::Background, BufferId::Shown, 0, 0, 1, 1), delay)
+                .unwrap();
+        }
+        assert_eq!(
+            queue.queue(op(BufferId::Background, BufferId::Shown, 0, 0, 1, 1), 99),
+            Err(crate::error::Error::BudgetExceeded)
+        );
+    }
+
+    #[test]
+    fn flush_copies_then_presents_and_marks_dirty() {
+        let mut render = Render::new(8, 4);
+        fill_rect(
+            render.buffers.get_mut(BufferId::Background),
+            8,
+            4,
+            &Clip::full(8, 4),
+            Rect::new(0, 0, 8, 4),
+            6,
+        );
+        render
+            .enqueue(op(BufferId::Background, BufferId::Shown, 0, 0, 8, 4), 0)
+            .unwrap();
+        render
+            .enqueue(op(BufferId::Shown, BufferId::Compose, 0, 0, 8, 4), 0)
+            .unwrap();
+        let mut framebuffer = crate::framebuffer::Framebuffer::new(8, 4, crate::palette::ZERO);
+        render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
+        assert!(framebuffer.pixels.iter().all(|&pixel| pixel == 6));
+        assert_eq!(framebuffer.dirty, vec![Rect::new(0, 0, 8, 4)]);
+        assert_eq!(render.queue.pending(), 0);
+    }
+
+    #[test]
+    fn overlapping_ops_keep_insertion_z_order() {
+        let mut render = Render::new(8, 4);
+        let mut framebuffer = crate::framebuffer::Framebuffer::new(8, 4, crate::palette::ZERO);
+        fill_rect(
+            render.buffers.get_mut(BufferId::Shown),
+            8,
+            4,
+            &Clip::full(8, 4),
+            Rect::new(0, 0, 8, 4),
+            1,
+        );
+        fill_rect(
+            render.buffers.get_mut(BufferId::Shown),
+            8,
+            4,
+            &Clip::full(8, 4),
+            Rect::new(2, 0, 2, 4),
+            2,
+        );
+        render
+            .enqueue(op(BufferId::Shown, BufferId::Compose, 0, 0, 4, 4), 0)
+            .unwrap();
+        render
+            .enqueue(op(BufferId::Shown, BufferId::Compose, 2, 0, 4, 4), 0)
+            .unwrap();
+        render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
+        assert_eq!(framebuffer.pixels[0], 1);
+        assert_eq!(framebuffer.pixels[2], 2);
+        assert_eq!(framebuffer.pixels[4], 1);
+        assert_eq!(framebuffer.pixels[5], 1);
+    }
+
+    #[test]
+    fn delayed_ops_wait_one_age_pass() {
+        let mut render = Render::new(4, 2);
+        let mut framebuffer = crate::framebuffer::Framebuffer::new(4, 2, crate::palette::ZERO);
+        fill_rect(
+            render.buffers.get_mut(BufferId::Shown),
+            4,
+            2,
+            &Clip::full(4, 2),
+            Rect::new(0, 0, 4, 2),
+            9,
+        );
+        render
+            .enqueue(op(BufferId::Shown, BufferId::Compose, 0, 0, 4, 2), 1)
+            .unwrap();
+        render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
+        assert_eq!(framebuffer.dirty.len(), 0);
+        assert_eq!(render.queue.pending(), 1);
+        render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
+        assert_eq!(framebuffer.dirty, vec![Rect::new(0, 0, 4, 2)]);
+        assert_eq!(framebuffer.pixels[0], 9);
+    }
+
+    #[test]
+    fn coverage_query_tests_eight_pixel_columns_and_rows() {
+        let mut queue = DrawQueue::new();
+        queue
+            .queue(op(BufferId::Shown, BufferId::Compose, 8, 4, 8, 4), 0)
+            .unwrap();
+        assert!(queue.overlap(Rect::new(8, 4, 1, 1), BufferId::Shown, BufferId::Compose));
+        assert!(queue.overlap(Rect::new(15, 7, 1, 1), BufferId::Shown, BufferId::Compose));
+        assert!(!queue.overlap(Rect::new(16, 4, 1, 1), BufferId::Shown, BufferId::Compose));
+        assert!(!queue.overlap(Rect::new(0, 4, 1, 1), BufferId::Shown, BufferId::Compose));
+        assert!(!queue.overlap(Rect::new(8, 8, 1, 1), BufferId::Shown, BufferId::Compose));
+        assert!(!queue.overlap(Rect::new(8, 4, 1, 1), BufferId::Background, BufferId::Compose));
+    }
+
+    #[test]
+    fn enqueue_clips_ops_to_the_active_window() {
+        let mut render = Render::new(10, 10);
+        render.clip = Clip::corners(2, 3, 5, 6);
+        render
+            .enqueue(op(BufferId::Background, BufferId::Shown, 0, 0, 10, 10), 0)
+            .unwrap();
+        render
+            .enqueue(op(BufferId::Shown, BufferId::Compose, 0, 0, 10, 10), 0)
+            .unwrap();
+        let mut framebuffer = crate::framebuffer::Framebuffer::new(10, 10, crate::palette::ZERO);
+        render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
+        assert_eq!(framebuffer.dirty, vec![Rect::new(2, 3, 4, 4)]);
     }
 }
