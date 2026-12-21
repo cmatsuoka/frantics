@@ -56,11 +56,18 @@ impl Tables {
         let mut sections: Vec<Section> = Vec::with_capacity(count);
         let mut cursor = HEADER_LEN;
         for _ in 0..count {
-            let header_end = cursor.checked_add(SECTION_HEADER_LEN).ok_or(Error::InvalidTables)?;
+            let header_end = cursor
+                .checked_add(SECTION_HEADER_LEN)
+                .ok_or(Error::InvalidTables)?;
             if header_end > blob.len() {
                 return Err(Error::InvalidTables);
             }
-            let tag = [blob[cursor], blob[cursor + 1], blob[cursor + 2], blob[cursor + 3]];
+            let tag = [
+                blob[cursor],
+                blob[cursor + 1],
+                blob[cursor + 2],
+                blob[cursor + 3],
+            ];
             let len = u32::from_le_bytes([
                 blob[cursor + 4],
                 blob[cursor + 5],
@@ -103,7 +110,11 @@ impl Tables {
 
     pub fn merge(&mut self, other: &Tables) {
         for section in &other.sections {
-            match self.sections.iter_mut().find(|entry| entry.tag == section.tag) {
+            match self
+                .sections
+                .iter_mut()
+                .find(|entry| entry.tag == section.tag)
+            {
                 Some(entry) => entry.data = section.data.clone(),
                 None => self.sections.push(section.clone()),
             }
@@ -153,10 +164,7 @@ mod tests {
 
     #[test]
     fn parses_unknown_sections_and_round_trips_canonically() {
-        let bytes = blob(&[
-            (TAG_DEFAULT_PALETTE, &[1, 2, 3]),
-            (*b"ZZZZ", &[9]),
-        ]);
+        let bytes = blob(&[(TAG_DEFAULT_PALETTE, &[1, 2, 3]), (*b"ZZZZ", &[9])]);
         let tables = Tables::parse(&bytes).unwrap();
         assert_eq!(tables.section(TAG_DEFAULT_PALETTE), Some(&[1, 2, 3][..]));
         assert_eq!(tables.section(*b"ZZZZ"), Some(&[9][..]));
@@ -173,8 +181,8 @@ mod tests {
             (TAG_OPTION_LISTS, &[2]),
         ])))
         .unwrap();
-        let overlay = Tables::parse(&blob(&[(TAG_OPTION_LISTS, &[7, 8]), (TAG_WIPE_ROWS, &[3])]))
-            .unwrap();
+        let overlay =
+            Tables::parse(&blob(&[(TAG_OPTION_LISTS, &[7, 8]), (TAG_WIPE_ROWS, &[3])])).unwrap();
         base.merge(&overlay);
         assert_eq!(base.section(TAG_TRANSITION_MATRIX), Some(&[1][..]));
         assert_eq!(base.section(TAG_OPTION_LISTS), Some(&[7, 8][..]));
@@ -192,7 +200,10 @@ mod tests {
         bad_version[4] = 2;
         assert_eq!(Tables::parse(&bad_version), Err(Error::InvalidTables));
         assert_eq!(
-            Tables::parse(&blob(&[(TAG_DEFAULT_PALETTE, &[1]), (TAG_DEFAULT_PALETTE, &[2])])),
+            Tables::parse(&blob(&[
+                (TAG_DEFAULT_PALETTE, &[1]),
+                (TAG_DEFAULT_PALETTE, &[2])
+            ])),
             Err(Error::InvalidTables)
         );
         let mut trailing = blob(&[(TAG_DEFAULT_PALETTE, &[1])]);

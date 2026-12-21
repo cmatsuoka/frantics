@@ -87,7 +87,10 @@ impl Settings {
     }
 
     pub const fn start_hour_minute(&self) -> (u8, u8) {
-        (((self.start_time / 100) % 100) as u8, (self.start_time % 100) as u8)
+        (
+            ((self.start_time / 100) % 100) as u8,
+            (self.start_time % 100) as u8,
+        )
     }
 }
 
@@ -117,7 +120,9 @@ mod tests {
 
     #[test]
     fn missing_keys_keep_defaults() {
-        let settings = Settings::parse(b"[ScreenSaver.ScreenAntics]\r\nSounds=0\r\nStartTime=1345\r\n").unwrap();
+        let settings =
+            Settings::parse(b"[ScreenSaver.ScreenAntics]\r\nSounds=0\r\nStartTime=1345\r\n")
+                .unwrap();
         assert!(!settings.sounds);
         assert!(settings.background);
         assert_eq!(settings.num_days, 1);

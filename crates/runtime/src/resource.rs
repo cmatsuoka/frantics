@@ -55,7 +55,11 @@ impl ResourceCache {
     }
 
     pub fn palette(&mut self, source: &dyn AssetSource, name: &str) -> Result<Palette, Error> {
-        if let Some((_, palette)) = self.palettes.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)) {
+        if let Some((_, palette)) = self
+            .palettes
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        {
             return Ok(*palette);
         }
         let palette = load_palette(source, name)?;
@@ -64,7 +68,11 @@ impl ResourceCache {
     }
 
     pub fn scene(&mut self, source: &dyn AssetSource, name: &str) -> Result<&Scr, Error> {
-        if let Some(index) = self.scenes.iter().position(|(key, _)| key.eq_ignore_ascii_case(name)) {
+        if let Some(index) = self
+            .scenes
+            .iter()
+            .position(|(key, _)| key.eq_ignore_ascii_case(name))
+        {
             return Ok(&self.scenes[index].1);
         }
         let scr = load_scene(source, name)?;
@@ -74,7 +82,11 @@ impl ResourceCache {
     }
 
     pub fn bitmap(&mut self, source: &dyn AssetSource, name: &str) -> Result<&BitmapSet, Error> {
-        if let Some(index) = self.bitmaps.iter().position(|(key, _)| key.eq_ignore_ascii_case(name)) {
+        if let Some(index) = self
+            .bitmaps
+            .iter()
+            .position(|(key, _)| key.eq_ignore_ascii_case(name))
+        {
             return Ok(&self.bitmaps[index].1);
         }
         let set = load_bitmap(source, name)?;

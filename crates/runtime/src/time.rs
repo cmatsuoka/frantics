@@ -199,7 +199,11 @@ mod tests {
         // 1000, 1016, 1032, 1048. The 50 ms actor fires at 1000 and 1050.
         assert_eq!(trace.firings.len(), 6);
         assert_eq!(
-            trace.firings.iter().map(|fire| fire.0).collect::<alloc::vec::Vec<_>>(),
+            trace
+                .firings
+                .iter()
+                .map(|fire| fire.0)
+                .collect::<alloc::vec::Vec<_>>(),
             alloc::vec![0, 0, 0, 0, 1, 1]
         );
     }

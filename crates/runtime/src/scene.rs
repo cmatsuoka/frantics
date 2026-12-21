@@ -4,9 +4,15 @@ use antics_assets::scr::Scr;
 use crate::dirty::Rect;
 use crate::error::Error;
 use crate::framebuffer::Framebuffer;
-use crate::render::{blit_sprite, BlitFlags, BufferId, Clip, DrawOp, Render, SourceImage, MODE_PRESENT};
+use crate::render::{
+    blit_sprite, BlitFlags, BufferId, Clip, DrawOp, Render, SourceImage, MODE_PRESENT,
+};
 
-pub fn compose_backdrop(render: &mut Render, framebuffer: &mut Framebuffer, scr: &Scr) -> Result<Rect, Error> {
+pub fn compose_backdrop(
+    render: &mut Render,
+    framebuffer: &mut Framebuffer,
+    scr: &Scr,
+) -> Result<Rect, Error> {
     let width = render.buffers.width;
     let height = render.buffers.height;
     if scr.width as i32 != width || scr.height as i32 > height {
@@ -131,9 +137,14 @@ mod tests {
         assert_eq!(rect, Rect::new(0, 0, 640, 480));
         for y in 0..scr.height as usize {
             let start = y * 640;
-            assert_eq!(&framebuffer.pixels[start..start + 640], &scr.pixels[start..start + 640]);
+            assert_eq!(
+                &framebuffer.pixels[start..start + 640],
+                &scr.pixels[start..start + 640]
+            );
         }
-        assert!(framebuffer.pixels[350 * 640..].iter().all(|&pixel| pixel == 0));
+        assert!(framebuffer.pixels[350 * 640..]
+            .iter()
+            .all(|&pixel| pixel == 0));
         assert_eq!(framebuffer.dirty, alloc::vec![Rect::new(0, 0, 640, 480)]);
     }
 
@@ -155,22 +166,37 @@ mod tests {
         let mut framebuffer = Framebuffer::new(640, 480, ZERO);
         compose_backdrop(&mut render, &mut framebuffer, &backdrop).unwrap();
         framebuffer.dirty_clear();
-        let rect = compose_sprite(&mut render, &mut framebuffer, frame, 50, 60, BlitFlags::default())
-            .unwrap()
-            .unwrap();
-        assert_eq!(rect, Rect::new(50, 60, frame.width as i32, frame.height as i32));
+        let rect = compose_sprite(
+            &mut render,
+            &mut framebuffer,
+            frame,
+            50,
+            60,
+            BlitFlags::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            rect,
+            Rect::new(50, 60, frame.width as i32, frame.height as i32)
+        );
         assert_eq!(framebuffer.dirty, alloc::vec![rect]);
         let mut checked_opaque = false;
         let mut checked_transparent = false;
         for sy in 0..frame.height as usize {
             for sx in 0..frame.width as usize {
                 let source = frame.pixels[sy * frame.width as usize + sx];
-                let dest = framebuffer.pixels[(60 + sy as i32) as usize * 640 + (50 + sx as i32) as usize];
+                let dest =
+                    framebuffer.pixels[(60 + sy as i32) as usize * 640 + (50 + sx as i32) as usize];
                 if source != 0 {
                     assert_eq!(dest, source);
                     checked_opaque = true;
                 } else {
-                    assert_eq!(dest, backdrop.pixels[(60 + sy as i32) as usize * 640 + (50 + sx as i32) as usize]);
+                    assert_eq!(
+                        dest,
+                        backdrop.pixels
+                            [(60 + sy as i32) as usize * 640 + (50 + sx as i32) as usize]
+                    );
                     checked_transparent = true;
                 }
             }
@@ -187,9 +213,16 @@ mod tests {
         render.clip = Clip::corners(0, 0, 99, 99);
         let mut framebuffer = Framebuffer::new(640, 480, ZERO);
         compose_backdrop(&mut render, &mut framebuffer, &backdrop).unwrap();
-        let rect = compose_sprite(&mut render, &mut framebuffer, frame, 60, 60, BlitFlags::default())
-            .unwrap()
-            .unwrap();
+        let rect = compose_sprite(
+            &mut render,
+            &mut framebuffer,
+            frame,
+            60,
+            60,
+            BlitFlags::default(),
+        )
+        .unwrap()
+        .unwrap();
         let full = Rect::new(60, 60, frame.width as i32, frame.height as i32);
         let expected = full.intersect(&Rect::new(0, 0, 100, 100)).unwrap();
         assert_eq!(rect, expected);

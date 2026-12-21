@@ -400,19 +400,20 @@ impl Render {
     }
 
     pub fn enqueue(&mut self, op: DrawOp, delay: u8) -> Result<(), crate::error::Error> {
-        let Some(rect) = self.clip.clamp(op.rect, self.buffers.width, self.buffers.height) else {
+        let Some(rect) = self
+            .clip
+            .clamp(op.rect, self.buffers.width, self.buffers.height)
+        else {
             return Ok(());
         };
-        self.queue.queue(
-            DrawOp {
-                rect,
-                ..op
-            },
-            delay,
-        )
+        self.queue.queue(DrawOp { rect, ..op }, delay)
     }
 
-    pub fn flush(&mut self, order: &[(BufferId, BufferId)], framebuffer: &mut crate::framebuffer::Framebuffer) {
+    pub fn flush(
+        &mut self,
+        order: &[(BufferId, BufferId)],
+        framebuffer: &mut crate::framebuffer::Framebuffer,
+    ) {
         for &(source, dest) in order {
             let ops = self.queue.take_ready(source, dest);
             for op in ops {
@@ -426,7 +427,12 @@ impl Render {
         self.queue.age();
     }
 
-    fn present(&self, source: BufferId, rect: Rect, framebuffer: &mut crate::framebuffer::Framebuffer) {
+    fn present(
+        &self,
+        source: BufferId,
+        rect: Rect,
+        framebuffer: &mut crate::framebuffer::Framebuffer,
+    ) {
         let width = self.buffers.width;
         let fb_width = framebuffer.width as i32;
         let fb_height = framebuffer.height as i32;
@@ -464,10 +470,16 @@ mod tests {
         let clip = Clip::corners(5, 4, 9, 8);
         let bounds = Rect::new(0, 0, 100, 100);
         assert_eq!(clip.clamp(bounds, 640, 480), Some(Rect::new(5, 4, 5, 5)));
-        assert_eq!(clip.clamp(Rect::new(9, 8, 1, 1), 640, 480), Some(Rect::new(9, 8, 1, 1)));
+        assert_eq!(
+            clip.clamp(Rect::new(9, 8, 1, 1), 640, 480),
+            Some(Rect::new(9, 8, 1, 1))
+        );
         assert_eq!(clip.clamp(Rect::new(10, 8, 1, 1), 640, 480), None);
         let full = Clip::full(640, 480);
-        assert_eq!(full.clamp(Rect::new(630, 470, 20, 20), 640, 480), Some(Rect::new(630, 470, 10, 10)));
+        assert_eq!(
+            full.clamp(Rect::new(630, 470, 20, 20), 640, 480),
+            Some(Rect::new(630, 470, 10, 10))
+        );
     }
 
     #[test]
@@ -481,7 +493,18 @@ mod tests {
         assert_eq!(pixels[1 * 10], 7);
         assert_eq!(pixels[2 * 10], 7);
         let mut target = vec![0u8; 100];
-        copy_rect(&mut target, 10, 10, &clip, Rect::new(2, 2, 10, 10), &pixels, 10, 10, 0, 0);
+        copy_rect(
+            &mut target,
+            10,
+            10,
+            &clip,
+            Rect::new(2, 2, 10, 10),
+            &pixels,
+            10,
+            10,
+            0,
+            0,
+        );
         assert_eq!(target[2 * 10 + 2], 0);
         assert_eq!(target[3 * 10 + 2], 7);
     }
@@ -660,7 +683,11 @@ mod tests {
         assert!(!queue.overlap(Rect::new(16, 4, 1, 1), BufferId::Shown, BufferId::Compose));
         assert!(!queue.overlap(Rect::new(0, 4, 1, 1), BufferId::Shown, BufferId::Compose));
         assert!(!queue.overlap(Rect::new(8, 8, 1, 1), BufferId::Shown, BufferId::Compose));
-        assert!(!queue.overlap(Rect::new(8, 4, 1, 1), BufferId::Background, BufferId::Compose));
+        assert!(!queue.overlap(
+            Rect::new(8, 4, 1, 1),
+            BufferId::Background,
+            BufferId::Compose
+        ));
     }
 
     #[test]

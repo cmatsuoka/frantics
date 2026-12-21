@@ -71,11 +71,7 @@ mod tests {
         palette[1] = [255, 0, 0];
         palette[2] = [0, 255, 0];
         palette[3] = [0, 0, 255];
-        let pixels = vec![
-            0, 1, 2, 3,
-            3, 2, 1, 0,
-            1, 1, 2, 2,
-        ];
+        let pixels = vec![0, 1, 2, 3, 3, 2, 1, 0, 1, 1, 2, 2];
         let image = visual::Image {
             width: 4,
             height: 3,
@@ -89,7 +85,10 @@ mod tests {
         let path = visual::write_bmp("m0", "harness-smoke", &image).unwrap();
         assert_eq!(visual::read(&path).unwrap(), bmp);
         let ppm = visual::write_ppm("m0", "harness-smoke", &image).unwrap();
-        assert_eq!(visual::read(&ppm).unwrap(), visual::encode_ppm(&image).unwrap());
+        assert_eq!(
+            visual::read(&ppm).unwrap(),
+            visual::encode_ppm(&image).unwrap()
+        );
     }
 
     fn load_archive() -> Archive {
@@ -123,7 +122,10 @@ mod tests {
             palette: &framebuffer.palette,
         };
         let path = visual::write_bmp("m2", "night-backdrop", &image).unwrap();
-        assert_eq!(visual::read(&path).unwrap(), visual::encode_bmp(&image).unwrap());
+        assert_eq!(
+            visual::read(&path).unwrap(),
+            visual::encode_bmp(&image).unwrap()
+        );
         visual::write_ppm("m2", "night-backdrop", &image).unwrap();
         assert!(framebuffer.pixels.iter().all(|&pixel| pixel < 16));
         assert_eq!(framebuffer.dirty, vec![Rect::new(0, 0, 640, 480)]);
@@ -138,7 +140,9 @@ mod tests {
         };
         visual::write_bmp("m2", "office-backdrop-350", &image).unwrap();
         visual::write_ppm("m2", "office-backdrop-350", &image).unwrap();
-        assert!(framebuffer.pixels[350 * 640..].iter().all(|&pixel| pixel == 0));
+        assert!(framebuffer.pixels[350 * 640..]
+            .iter()
+            .all(|&pixel| pixel == 0));
 
         let set = resource::load_bitmap(&source, "MJJOG2.BMP").unwrap();
         scene::compose_backdrop(&mut render, &mut framebuffer, &night).unwrap();
@@ -164,7 +168,10 @@ mod tests {
             palette: &framebuffer.palette,
         };
         let path = visual::write_bmp("m2", "night-mjjog2-frames", &image).unwrap();
-        assert_eq!(visual::read(&path).unwrap(), visual::encode_bmp(&image).unwrap());
+        assert_eq!(
+            visual::read(&path).unwrap(),
+            visual::encode_bmp(&image).unwrap()
+        );
         visual::write_ppm("m2", "night-mjjog2-frames", &image).unwrap();
         assert!(!framebuffer.dirty.is_empty());
     }
@@ -217,7 +224,10 @@ mod tests {
                 };
                 let label = alloc::format!("{stem}-frame{index}");
                 let bmp = visual::write_bmp("m1b", &label, &image).unwrap();
-                assert_eq!(visual::read(&bmp).unwrap(), visual::encode_bmp(&image).unwrap());
+                assert_eq!(
+                    visual::read(&bmp).unwrap(),
+                    visual::encode_bmp(&image).unwrap()
+                );
                 visual::write_ppm("m1b", &label, &image).unwrap();
             }
         }
