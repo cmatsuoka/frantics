@@ -45,6 +45,7 @@ mod tests {
     use crate::Error;
     use crate::pal::Palette;
     use crate::scr::Scr;
+    use crate::ttm::Ttm;
 
     fn corpus_archive() -> (Archive, Vec<u8>, Vec<u8>) {
         let map = corpus::read("RESOURCE.MAP");
@@ -280,6 +281,61 @@ mod tests {
         }
         assert_eq!(records, 10);
         assert_eq!(sequences, 66);
+    }
+
+    #[test]
+    fn ttm_corpus_walks_all_scripts() {
+        let (archive, _, _) = corpus_archive();
+        let mut files = 0;
+        let mut labels = 0usize;
+        for record in &archive.records {
+            if !record.name.ends_with(".TTM") {
+                continue;
+            }
+            let ttm = Ttm::parse(&record.payload).unwrap();
+            assert_eq!(ttm.pages.len(), ttm.page_count as usize);
+            labels += ttm.labels.len();
+            files += 1;
+        }
+        assert_eq!(files, 41);
+        assert_eq!(labels, 616);
+    }
+
+    #[test]
+    fn ttm_fishwalk_first_page_decodes_per_the_worked_example() {
+        let (archive, _, _) = corpus_archive();
+        let record = archive.get("FISHWALK.TTM").unwrap();
+        let ttm = Ttm::parse(&record.payload).unwrap();
+        assert_eq!(ttm.page_count, 23);
+        let page = &ttm.pages[0];
+        let opcodes: Vec<u16> = page
+            .records
+            .iter()
+            .map(|record| match record {
+                crate::ttm::TtmRecord::Words { opcode, .. } => *opcode,
+                crate::ttm::TtmRecord::Array { opcode, .. } => *opcode,
+                crate::ttm::TtmRecord::String { opcode, .. } => *opcode,
+            })
+            .collect();
+        assert_eq!(opcodes, vec![0xC801, 0x4E00, 0x1061, 0xF05F, 0xF01F]);
+        let strings: Vec<Vec<u8>> = page
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                crate::ttm::TtmRecord::String { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            strings,
+            vec![
+                b"JOHNCAST.PAL".to_vec(),
+                b"ISLETEMP.SCR".to_vec(),
+            ]
+        );
+        let second = &ttm.pages[1];
+        assert!(page.records.len() == 5);
+        assert!(second.records.len() >= 10);
     }
 
     #[test]
