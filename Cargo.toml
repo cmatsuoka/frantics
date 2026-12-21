@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/assets", "crates/runtime", "crates/wasm"]
+default-members = ["crates/assets", "crates/runtime"]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
