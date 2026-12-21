@@ -1,0 +1,197 @@
+use antics_assets::bmp::Frame;
+use antics_assets::scr::Scr;
+
+use crate::dirty::Rect;
+use crate::error::Error;
+use crate::framebuffer::Framebuffer;
+use crate::render::{blit_sprite, BlitFlags, BufferId, Clip, DrawOp, Render, SourceImage, MODE_PRESENT};
+
+pub fn compose_backdrop(render: &mut Render, framebuffer: &mut Framebuffer, scr: &Scr) -> Result<Rect, Error> {
+    let width = render.buffers.width;
+    let height = render.buffers.height;
+    if scr.width as i32 != width || scr.height as i32 > height {
+        return Err(Error::Unsupported);
+    }
+    let background = render.buffers.get_mut(BufferId::Background);
+    crate::render::clear(background, 0);
+    for y in 0..scr.height as usize {
+        let dst = y * width as usize;
+        let src = y * scr.width as usize;
+        let row = &scr.pixels[src..src + scr.width as usize];
+        background[dst..dst + width as usize].copy_from_slice(row);
+    }
+    let full = Rect::new(0, 0, width, height);
+    let saved = render.clip;
+    render.clip = Clip::full(width, height);
+    render.enqueue(
+        DrawOp {
+            rect: full,
+            source: BufferId::Background,
+            dest: BufferId::Shown,
+            mode: MODE_PRESENT,
+        },
+        0,
+    )?;
+    render.enqueue(
+        DrawOp {
+            rect: full,
+            source: BufferId::Shown,
+            dest: BufferId::Compose,
+            mode: MODE_PRESENT,
+        },
+        0,
+    )?;
+    render.flush(&crate::render::DEFAULT_FLUSH_ORDER, framebuffer);
+    render.clip = saved;
+    Ok(full)
+}
+
+pub fn compose_sprite(
+    render: &mut Render,
+    framebuffer: &mut Framebuffer,
+    frame: &Frame,
+    x: i32,
+    y: i32,
+    flags: BlitFlags,
+) -> Result<Option<Rect>, Error> {
+    let source = SourceImage {
+        width: frame.width as i32,
+        height: frame.height as i32,
+        pixels: &frame.pixels,
+    };
+    let width = render.buffers.width;
+    let height = render.buffers.height;
+    let clip = render.clip;
+    let Some(rect) = blit_sprite(
+        render.buffers.get_mut(BufferId::Shown),
+        width,
+        height,
+        &clip,
+        source,
+        x,
+        y,
+        flags,
+    ) else {
+        return Ok(None);
+    };
+    render.enqueue(
+        DrawOp {
+            rect,
+            source: BufferId::Shown,
+            dest: BufferId::Compose,
+            mode: MODE_PRESENT,
+        },
+        0,
+    )?;
+    render.flush(&crate::render::DEFAULT_FLUSH_ORDER, framebuffer);
+    Ok(Some(rect))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::corpus;
+    use crate::host::AssetSource;
+    use crate::palette::ZERO;
+    use crate::resource::load_bitmap;
+    use antics_assets::archive::Archive;
+
+    struct ArchiveSource<'a>(&'a Archive);
+
+    impl AssetSource for ArchiveSource<'_> {
+        fn load(&self, name: &str) -> Option<&[u8]> {
+            self.0.get(name).map(|record| record.payload.as_slice())
+        }
+    }
+
+    fn archive() -> Archive {
+        let map = corpus::read("RESOURCE.MAP");
+        let data = corpus::read("RESOURCE.001");
+        Archive::parse(&map, &data).unwrap()
+    }
+
+    fn scene(name: &str) -> Scr {
+        let archive = archive();
+        let source = ArchiveSource(&archive);
+        crate::resource::load_scene(&source, name).unwrap()
+    }
+
+    fn bitmap(name: &str) -> antics_assets::bmp::BitmapSet {
+        let archive = archive();
+        let source = ArchiveSource(&archive);
+        load_bitmap(&source, name).unwrap()
+    }
+
+    #[test]
+    fn backdrop_is_top_anchored_and_low_rows_clear_to_index_zero() {
+        let scr = scene("JOFFICE.SCR");
+        let mut render = Render::new(640, 480);
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        let rect = compose_backdrop(&mut render, &mut framebuffer, &scr).unwrap();
+        assert_eq!(rect, Rect::new(0, 0, 640, 480));
+        for y in 0..scr.height as usize {
+            let start = y * 640;
+            assert_eq!(&framebuffer.pixels[start..start + 640], &scr.pixels[start..start + 640]);
+        }
+        assert!(framebuffer.pixels[350 * 640..].iter().all(|&pixel| pixel == 0));
+        assert_eq!(framebuffer.dirty, alloc::vec![Rect::new(0, 0, 640, 480)]);
+    }
+
+    #[test]
+    fn full_height_backdrop_keeps_all_rows() {
+        let scr = scene("NIGHT.SCR");
+        let mut render = Render::new(640, 480);
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        compose_backdrop(&mut render, &mut framebuffer, &scr).unwrap();
+        assert_eq!(framebuffer.pixels, scr.pixels);
+    }
+
+    #[test]
+    fn sprite_composition_marks_only_the_sprite_rect() {
+        let backdrop = scene("NIGHT.SCR");
+        let set = bitmap("MJJOG2.BMP");
+        let frame = &set.frames[0];
+        let mut render = Render::new(640, 480);
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        compose_backdrop(&mut render, &mut framebuffer, &backdrop).unwrap();
+        framebuffer.dirty_clear();
+        let rect = compose_sprite(&mut render, &mut framebuffer, frame, 50, 60, BlitFlags::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(rect, Rect::new(50, 60, frame.width as i32, frame.height as i32));
+        assert_eq!(framebuffer.dirty, alloc::vec![rect]);
+        let mut checked_opaque = false;
+        let mut checked_transparent = false;
+        for sy in 0..frame.height as usize {
+            for sx in 0..frame.width as usize {
+                let source = frame.pixels[sy * frame.width as usize + sx];
+                let dest = framebuffer.pixels[(60 + sy as i32) as usize * 640 + (50 + sx as i32) as usize];
+                if source != 0 {
+                    assert_eq!(dest, source);
+                    checked_opaque = true;
+                } else {
+                    assert_eq!(dest, backdrop.pixels[(60 + sy as i32) as usize * 640 + (50 + sx as i32) as usize]);
+                    checked_transparent = true;
+                }
+            }
+        }
+        assert!(checked_opaque && checked_transparent);
+    }
+
+    #[test]
+    fn sprite_respects_the_clip_window() {
+        let backdrop = scene("NIGHT.SCR");
+        let set = bitmap("MJJOG2.BMP");
+        let frame = &set.frames[0];
+        let mut render = Render::new(640, 480);
+        render.clip = Clip::corners(0, 0, 99, 99);
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        compose_backdrop(&mut render, &mut framebuffer, &backdrop).unwrap();
+        let rect = compose_sprite(&mut render, &mut framebuffer, frame, 60, 60, BlitFlags::default())
+            .unwrap()
+            .unwrap();
+        let full = Rect::new(60, 60, frame.width as i32, frame.height as i32);
+        let expected = full.intersect(&Rect::new(0, 0, 100, 100)).unwrap();
+        assert_eq!(rect, expected);
+    }
+}
