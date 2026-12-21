@@ -98,6 +98,77 @@ mod tests {
         Archive::parse(&map, &data).unwrap()
     }
 
+    struct CorpusSource<'a>(&'a Archive);
+
+    impl host::AssetSource for CorpusSource<'_> {
+        fn load(&self, name: &str) -> Option<&[u8]> {
+            self.0.get(name).map(|record| record.payload.as_slice())
+        }
+    }
+
+    #[test]
+    fn m2_composed_scene_visual_gate() {
+        let archive = load_archive();
+        let source = CorpusSource(&archive);
+        let palette = resource::load_palette(&source, "JOHNCAST.PAL").unwrap();
+        let mut render = render::Render::new(640, 480);
+        let mut framebuffer = Framebuffer::new(640, 480, palette);
+
+        let night = resource::load_scene(&source, "NIGHT.SCR").unwrap();
+        scene::compose_backdrop(&mut render, &mut framebuffer, &night).unwrap();
+        let image = visual::Image {
+            width: 640,
+            height: 480,
+            pixels: &framebuffer.pixels,
+            palette: &framebuffer.palette,
+        };
+        let path = visual::write_bmp("m2", "night-backdrop", &image).unwrap();
+        assert_eq!(visual::read(&path).unwrap(), visual::encode_bmp(&image).unwrap());
+        visual::write_ppm("m2", "night-backdrop", &image).unwrap();
+        assert!(framebuffer.pixels.iter().all(|&pixel| pixel < 16));
+        assert_eq!(framebuffer.dirty, vec![Rect::new(0, 0, 640, 480)]);
+
+        let office = resource::load_scene(&source, "JOFFICE.SCR").unwrap();
+        scene::compose_backdrop(&mut render, &mut framebuffer, &office).unwrap();
+        let image = visual::Image {
+            width: 640,
+            height: 480,
+            pixels: &framebuffer.pixels,
+            palette: &framebuffer.palette,
+        };
+        visual::write_bmp("m2", "office-backdrop-350", &image).unwrap();
+        visual::write_ppm("m2", "office-backdrop-350", &image).unwrap();
+        assert!(framebuffer.pixels[350 * 640..].iter().all(|&pixel| pixel == 0));
+
+        let set = resource::load_bitmap(&source, "MJJOG2.BMP").unwrap();
+        scene::compose_backdrop(&mut render, &mut framebuffer, &night).unwrap();
+        framebuffer.dirty_clear();
+        for (index, frame) in set.frames.iter().take(6).enumerate() {
+            let rect = scene::compose_sprite(
+                &mut render,
+                &mut framebuffer,
+                frame,
+                40 + index as i32 * 70,
+                120 + index as i32 * 20,
+                render::BlitFlags::default(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(rect.w, frame.width as i32);
+            assert_eq!(rect.h, frame.height as i32);
+        }
+        let image = visual::Image {
+            width: 640,
+            height: 480,
+            pixels: &framebuffer.pixels,
+            palette: &framebuffer.palette,
+        };
+        let path = visual::write_bmp("m2", "night-mjjog2-frames", &image).unwrap();
+        assert_eq!(visual::read(&path).unwrap(), visual::encode_bmp(&image).unwrap());
+        visual::write_ppm("m2", "night-mjjog2-frames", &image).unwrap();
+        assert!(!framebuffer.dirty.is_empty());
+    }
+
     fn dump_scr(archive: &Archive, palette: &[[u8; 3]; 16], name: &str, wide: bool) {
         let record = archive.get(name).unwrap();
         let scr = Scr::parse(&record.payload).unwrap();
