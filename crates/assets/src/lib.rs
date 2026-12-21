@@ -33,6 +33,7 @@ mod corpus;
 mod tests {
     use super::corpus;
 
+    use crate::ads::Ads;
     use crate::archive::Archive;
     use crate::bmp::{BitmapSet, OVERLAY_RECORDS};
     use crate::chunk::{self, Chunk};
@@ -249,6 +250,36 @@ mod tests {
             assert_eq!(wave.wave.bits_per_sample, 8);
             assert!(!wave.wave.data.is_empty());
         }
+    }
+
+    #[test]
+    fn ads_corpus_walks_all_records() {
+        let (archive, _, _) = corpus_archive();
+        let mut records = 0;
+        let mut sequences = 0usize;
+        for record in &archive.records {
+            if !record.name.ends_with(".ADS") {
+                continue;
+            }
+            let ads = Ads::parse(&record.payload).unwrap();
+            assert_eq!(ads.head, 1);
+            assert!(ads.sequences.len() <= 80);
+            assert_eq!(ads.tags.len(), ads.sequences.len());
+            // TAG list order equals sequence order; a sequence whose label
+            // id differs from 1 opens with that slot word, an id-1 sequence
+            // starts directly on opcode.
+            for (k, (id, _)) in ads.tags.iter().enumerate() {
+                if *id != 1 {
+                    assert_eq!(ads.sequences[k][0].word0, *id);
+                } else {
+                    assert_ne!(ads.sequences[k][0].word0, 1);
+                }
+            }
+            sequences += ads.sequences.len();
+            records += 1;
+        }
+        assert_eq!(records, 10);
+        assert_eq!(sequences, 66);
     }
 
     #[test]
