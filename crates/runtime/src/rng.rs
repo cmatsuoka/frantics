@@ -80,7 +80,7 @@ mod tests {
     fn modulo_consumes_one_output() {
         let mut a = Rng::new();
         let mut b = Rng::new();
-        assert_eq!(a.next_below(6), 0);
+        assert_eq!(a.next_below(6), 0xEA0B % 6);
         assert_eq!(b.next_u16(), 0xEA0B);
         assert_eq!(a.next_u16(), b.next_u16());
     }
