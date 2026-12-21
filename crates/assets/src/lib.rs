@@ -38,6 +38,7 @@ mod tests {
     use crate::chunk::{self, Chunk};
     use crate::ini::{self, Ini};
     use crate::vin;
+    use crate::ne;
     use crate::wave;
     use crate::lzw;
     use crate::Error;
@@ -221,6 +222,33 @@ mod tests {
         bytes.extend_from_slice(&fmt);
         bytes.extend_from_slice(&data);
         bytes
+    }
+
+    #[test]
+    fn ne_corpus_extracts_the_shipped_waves() {
+        let image = corpus::read("SCRANTIC.EXE");
+        let resources = ne::parse(&image).unwrap();
+        // The shipped image spells its own module name SCRNATIC.
+        assert_eq!(resources.module_name, b"SCRNATIC".to_vec());
+        assert_eq!(resources.names.len(), 27);
+        assert_eq!(resources.waves.len(), 23);
+        let mut seen = Vec::new();
+        for wave in &resources.waves {
+            // Directory ordinals map to names alphabetically; validate the
+            // name itself against the shipped WAVESFX set (11/13 absent).
+            assert_eq!(&wave.name[..7], b"WAVESFX");
+            let number: usize = std::str::from_utf8(&wave.name[7..])
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(1 <= number && number <= 25 && number != 11 && number != 13);
+            assert!(seen.iter().all(|&n: &usize| n != number));
+            seen.push(number);
+            assert!(wave::is_pcm(&wave.wave));
+            assert_eq!((wave.wave.channels, wave.wave.sample_rate), (1, 11025));
+            assert_eq!(wave.wave.bits_per_sample, 8);
+            assert!(!wave.wave.data.is_empty());
+        }
     }
 
     #[test]
