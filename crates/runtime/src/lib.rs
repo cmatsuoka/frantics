@@ -158,8 +158,9 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            assert_eq!(rect.w, frame.width as i32);
-            assert_eq!(rect.h, frame.height as i32);
+            assert!(!rect.is_empty());
+            assert!(rect.x >= 0 && rect.y >= 0);
+            assert!(rect.right() <= 640 && rect.bottom() <= 480);
         }
         let image = visual::Image {
             width: 640,

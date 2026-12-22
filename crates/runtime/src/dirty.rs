@@ -18,11 +18,11 @@ impl Rect {
     }
 
     pub const fn right(&self) -> i32 {
-        self.x + self.w
+        self.x.saturating_add(self.w)
     }
 
     pub const fn bottom(&self) -> i32 {
-        self.y + self.h
+        self.y.saturating_add(self.h)
     }
 
     pub fn intersect(&self, other: &Rect) -> Option<Rect> {

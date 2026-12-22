@@ -128,6 +128,32 @@ mod tests {
         load_bitmap(&source, name).unwrap()
     }
 
+    fn opaque_bbox(frame: &Frame, x: i32, y: i32, window: Option<Rect>) -> Rect {
+        let mut x0 = i32::MAX;
+        let mut y0 = i32::MAX;
+        let mut x1 = i32::MIN;
+        let mut y1 = i32::MIN;
+        for sy in 0..frame.height as i32 {
+            for sx in 0..frame.width as i32 {
+                if frame.pixels[(sy * frame.width as i32 + sx) as usize] == 0 {
+                    continue;
+                }
+                let px = x + sx;
+                let py = y + sy;
+                if let Some(w) = window {
+                    if px < w.x || py < w.y || px >= w.right() || py >= w.bottom() {
+                        continue;
+                    }
+                }
+                x0 = x0.min(px);
+                y0 = y0.min(py);
+                x1 = x1.max(px);
+                y1 = y1.max(py);
+            }
+        }
+        Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+    }
+
     #[test]
     fn backdrop_is_top_anchored_and_low_rows_clear_to_index_zero() {
         let scr = scene("JOFFICE.SCR");
@@ -176,10 +202,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(
-            rect,
-            Rect::new(50, 60, frame.width as i32, frame.height as i32)
-        );
+        assert_eq!(rect, opaque_bbox(frame, 50, 60, None));
         assert_eq!(framebuffer.dirty, alloc::vec![rect]);
         let mut checked_opaque = false;
         let mut checked_transparent = false;
@@ -223,8 +246,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let full = Rect::new(60, 60, frame.width as i32, frame.height as i32);
-        let expected = full.intersect(&Rect::new(0, 0, 100, 100)).unwrap();
+        let expected = opaque_bbox(frame, 60, 60, Some(Rect::new(0, 0, 100, 100)));
         assert_eq!(rect, expected);
     }
 }

@@ -4,11 +4,11 @@ pub const PIXEL_MASK: u8 = 0x0F;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Clip {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
-    pub enabled: bool,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    enabled: bool,
 }
 
 impl Clip {
@@ -53,8 +53,8 @@ impl Clip {
             Rect::new(
                 self.left,
                 self.top,
-                self.right - self.left + 1,
-                self.bottom - self.top + 1,
+                self.right.saturating_add(1).saturating_sub(self.left),
+                self.bottom.saturating_add(1).saturating_sub(self.top),
             )
         } else {
             Rect::new(0, 0, width, height)
@@ -62,7 +62,8 @@ impl Clip {
     }
 
     pub fn clamp(&self, rect: Rect, width: i32, height: i32) -> Option<Rect> {
-        rect.intersect(&self.bounds(width, height))
+        let clipped = rect.intersect(&self.bounds(width, height))?;
+        clipped.intersect(&Rect::new(0, 0, width, height))
     }
 }
 
@@ -79,6 +80,24 @@ pub struct SourceImage<'a> {
     pub pixels: &'a [u8],
 }
 
+fn surface_len(width: i32, height: i32) -> Option<usize> {
+    let width = usize::try_from(width).ok()?;
+    let height = usize::try_from(height).ok()?;
+    width.checked_mul(height)
+}
+
+fn touched_rect(touched: Option<(i32, i32, i32, i32)>) -> Option<Rect> {
+    let (x0, y0, x1, y1) = touched?;
+    Some(Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1))
+}
+
+fn extend_touched(touched: &mut Option<(i32, i32, i32, i32)>, x: i32, y: i32) {
+    *touched = Some(match *touched {
+        Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+        None => (x, y, x, y),
+    });
+}
+
 pub fn fill_rect(
     dst: &mut [u8],
     width: i32,
@@ -87,6 +106,9 @@ pub fn fill_rect(
     rect: Rect,
     color: u8,
 ) -> Option<Rect> {
+    if dst.len() != surface_len(width, height)? {
+        return None;
+    }
     let clipped = clip.clamp(rect, width, height)?;
     let color = color & PIXEL_MASK;
     for y in clipped.y..clipped.bottom() {
@@ -116,9 +138,16 @@ pub fn copy_rect(
     src_x: i32,
     src_y: i32,
 ) -> Option<Rect> {
+    if dst.len() != surface_len(width, height)? {
+        return None;
+    }
+    if src.len() != surface_len(src_width, src_height)? {
+        return None;
+    }
     let clipped = clip.clamp(dst_rect, width, height)?;
     let offset_x = src_x + (clipped.x - dst_rect.x);
     let offset_y = src_y + (clipped.y - dst_rect.y);
+    let mut touched: Option<(i32, i32, i32, i32)> = None;
     for y in 0..clipped.h {
         let sy = offset_y + y;
         if sy < 0 || sy >= src_height {
@@ -131,10 +160,13 @@ pub fn copy_rect(
             if sx < 0 || sx >= src_width {
                 continue;
             }
-            dst[dst_row + (clipped.x + x) as usize] = src[src_row + sx as usize] & PIXEL_MASK;
+            let px = clipped.x + x;
+            let py = clipped.y + y;
+            dst[dst_row + px as usize] = src[src_row + sx as usize] & PIXEL_MASK;
+            extend_touched(&mut touched, px, py);
         }
     }
-    Some(clipped)
+    touched_rect(touched)
 }
 
 pub fn blit_sprite(
@@ -147,8 +179,15 @@ pub fn blit_sprite(
     y: i32,
     flags: BlitFlags,
 ) -> Option<Rect> {
+    if dst.len() != surface_len(width, height)? {
+        return None;
+    }
+    if sprite.pixels.len() != surface_len(sprite.width, sprite.height)? {
+        return None;
+    }
     let dest = Rect::new(x, y, sprite.width, sprite.height);
     let clipped = clip.clamp(dest, width, height)?;
+    let mut touched: Option<(i32, i32, i32, i32)> = None;
     for dy in 0..clipped.h {
         let local_y = clipped.y - y + dy;
         let sy = if flags.mirror_y {
@@ -175,12 +214,14 @@ pub fn blit_sprite(
             if source == 0 {
                 continue;
             }
-            let mask = if source != 0 { PIXEL_MASK } else { 0 };
-            let target = &mut dst[dst_row + (clipped.x + dx) as usize];
-            *target = (*target & !mask) | (source & mask);
+            let px = clipped.x + dx;
+            let py = clipped.y + dy;
+            let target = &mut dst[dst_row + px as usize];
+            *target = (*target & !PIXEL_MASK) | source;
+            extend_touched(&mut touched, px, py);
         }
     }
-    Some(clipped)
+    touched_rect(touched)
 }
 
 pub const BUCKET_SLOTS: usize = 20;
@@ -490,8 +531,8 @@ mod tests {
             fill_rect(&mut pixels, 10, 10, &clip, Rect::new(-2, 1, 3, 2), 7),
             Some(Rect::new(0, 1, 1, 2))
         );
-        assert_eq!(pixels[1 * 10], 7);
-        assert_eq!(pixels[2 * 10], 7);
+        assert_eq!(pixels[10], 7);
+        assert_eq!(pixels[20], 7);
         let mut target = vec![0u8; 100];
         copy_rect(
             &mut target,
@@ -564,6 +605,203 @@ mod tests {
         assert_eq!(dst[1], 3);
         assert_eq!(dst[2], 4);
         assert_eq!(dst[3 * 5], 14);
+    }
+
+    #[test]
+    fn clip_window_larger_than_canvas_is_clamped() {
+        let clip = Clip::corners(0, 0, 100, 100);
+        let mut pixels = vec![0u8; 100];
+        assert_eq!(
+            fill_rect(&mut pixels, 10, 10, &clip, Rect::new(5, 5, 50, 50), 7),
+            Some(Rect::new(5, 5, 5, 5))
+        );
+        assert_eq!(pixels[5 * 10 + 5], 7);
+        assert_eq!(pixels[9 * 10 + 9], 7);
+        assert_eq!(pixels[4 * 10 + 4], 0);
+        let negative = Clip::corners(-5, -5, 5, 5);
+        assert_eq!(
+            fill_rect(&mut pixels, 10, 10, &negative, Rect::new(0, 0, 10, 10), 3),
+            Some(Rect::new(0, 0, 6, 6))
+        );
+    }
+
+    #[test]
+    fn enabled_clip_window_restricts_primitives() {
+        let clip = Clip::corners(1, 1, 2, 2);
+        let mut pixels = vec![0u8; 100];
+        assert_eq!(
+            fill_rect(&mut pixels, 10, 10, &clip, Rect::new(0, 0, 10, 10), 9),
+            Some(Rect::new(1, 1, 2, 2))
+        );
+        assert_eq!(pixels[11], 9);
+        assert_eq!(pixels[12], 9);
+        assert_eq!(pixels[21], 9);
+        assert_eq!(pixels[22], 9);
+        assert_eq!(pixels[0], 0);
+        assert_eq!(pixels[3 * 10 + 3], 0);
+        let sprite = SourceImage {
+            width: 4,
+            height: 4,
+            pixels: &[1; 16],
+        };
+        assert_eq!(
+            blit_sprite(
+                &mut pixels,
+                10,
+                10,
+                &clip,
+                sprite,
+                0,
+                0,
+                BlitFlags::default()
+            ),
+            Some(Rect::new(1, 1, 2, 2))
+        );
+    }
+
+    #[test]
+    fn mismatched_surface_lengths_are_rejected() {
+        let clip = Clip::full(10, 10);
+        let mut short = vec![0u8; 50];
+        assert_eq!(
+            fill_rect(&mut short, 10, 10, &clip, Rect::new(0, 0, 5, 5), 3),
+            None
+        );
+        let mut dst = vec![0u8; 100];
+        let bad_sprite = SourceImage {
+            width: 2,
+            height: 2,
+            pixels: &[1, 2, 3],
+        };
+        assert_eq!(
+            blit_sprite(
+                &mut dst,
+                10,
+                10,
+                &clip,
+                bad_sprite,
+                0,
+                0,
+                BlitFlags::default()
+            ),
+            None
+        );
+        assert_eq!(
+            copy_rect(
+                &mut dst,
+                10,
+                10,
+                &clip,
+                Rect::new(0, 0, 4, 4),
+                &[0],
+                2,
+                2,
+                0,
+                0
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn sprite_mirror_y_flips_source_rows() {
+        let clip = Clip::full(4, 4);
+        let sprite = SourceImage {
+            width: 2,
+            height: 2,
+            pixels: &[0, 1, 2, 0],
+        };
+        let mut dst = vec![5u8; 16];
+        blit_sprite(
+            &mut dst,
+            4,
+            4,
+            &clip,
+            sprite,
+            0,
+            0,
+            BlitFlags {
+                mirror_x: false,
+                mirror_y: true,
+            },
+        );
+        assert_eq!(&dst[0..2], &[2, 5]);
+        assert_eq!(&dst[4..6], &[5, 1]);
+    }
+
+    #[test]
+    fn copy_rect_skips_source_pixels_out_of_bounds() {
+        let clip = Clip::full(4, 4);
+        let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1];
+        let mut dst = vec![0u8; 16];
+        assert_eq!(
+            copy_rect(
+                &mut dst,
+                4,
+                4,
+                &clip,
+                Rect::new(-2, -2, 4, 4),
+                &src,
+                4,
+                4,
+                0,
+                0
+            ),
+            Some(Rect::new(0, 0, 2, 2))
+        );
+        assert_eq!(dst[0], 11);
+        assert_eq!(dst[1], 12);
+        assert_eq!(dst[4], 15);
+        assert_eq!(dst[5], 1);
+        let mut shifted = vec![0u8; 16];
+        assert_eq!(
+            copy_rect(
+                &mut shifted,
+                4,
+                4,
+                &clip,
+                Rect::new(0, 0, 4, 4),
+                &src,
+                4,
+                4,
+                -3,
+                -3
+            ),
+            Some(Rect::new(3, 3, 1, 1))
+        );
+        assert_eq!(shifted[3 * 4 + 3], 1);
+        assert_eq!(shifted[0], 0);
+    }
+
+    #[test]
+    fn fully_transparent_sprite_touches_nothing() {
+        let clip = Clip::full(4, 4);
+        let sprite = SourceImage {
+            width: 2,
+            height: 2,
+            pixels: &[0, 0, 0, 0],
+        };
+        let mut dst = vec![5u8; 16];
+        assert_eq!(
+            blit_sprite(&mut dst, 4, 4, &clip, sprite, 0, 0, BlitFlags::default()),
+            None
+        );
+        assert!(dst.iter().all(|&pixel| pixel == 5));
+    }
+
+    #[test]
+    fn high_nibble_is_masked_in_fill_and_blit() {
+        let clip = Clip::full(2, 2);
+        let mut dst = vec![0u8; 4];
+        fill_rect(&mut dst, 2, 2, &clip, Rect::new(0, 0, 2, 2), 0xF7);
+        assert!(dst.iter().all(|&pixel| pixel == 0x07));
+        let sprite = SourceImage {
+            width: 2,
+            height: 2,
+            pixels: &[0xAF, 0x01, 0x02, 0x03],
+        };
+        blit_sprite(&mut dst, 2, 2, &clip, sprite, 0, 0, BlitFlags::default());
+        assert_eq!(dst, alloc::vec![0x0F, 0x01, 0x02, 0x03]);
     }
 
     fn op(source: BufferId, dest: BufferId, x: i32, y: i32, w: i32, h: i32) -> DrawOp {
