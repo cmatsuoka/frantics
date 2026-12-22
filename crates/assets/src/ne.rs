@@ -62,13 +62,14 @@ pub fn parse(image: &[u8]) -> Result<NeResources, Error> {
         return Err(Error::Truncated);
     }
     let ne = u32::from_le_bytes([image[0x3C], image[0x3D], image[0x3E], image[0x3F]]) as usize;
-    if image.get(ne..ne + 2).ok_or(Error::Truncated)? != b"NE" {
+    let magic_end = ne.checked_add(2).ok_or(Error::Truncated)?;
+    if image.get(ne..magic_end).ok_or(Error::Truncated)? != b"NE" {
         return Err(Error::InvalidMagic);
     }
     let field = |offset: usize| -> Result<usize, Error> {
         let at = ne
             .checked_add(offset)
-            .filter(|&end| end + 2 <= image.len())
+            .filter(|&at| at <= image.len() - 2)
             .ok_or(Error::Truncated)?;
         Ok(u16::from_le_bytes([image[at], image[at + 1]]) as usize)
     };
@@ -76,20 +77,26 @@ pub fn parse(image: &[u8]) -> Result<NeResources, Error> {
     let resident_name = field(0x26)?;
     let module_reference = field(0x28)?;
     let align = field(0x32)?;
+    if align >= 32 {
+        return Err(Error::InvalidFormat);
+    }
 
     // Resource table: alignment word first, then type blocks until the
     // zero type-word terminator (bounded by the module reference table).
     let at = ne
         .checked_add(resource_table)
-        .filter(|&end| end + 2 <= image.len())
+        .filter(|&at| at <= image.len() - 2)
         .ok_or(Error::Truncated)?;
     if u16::from_le_bytes([image[at], image[at + 1]]) as usize != align {
         return Err(Error::InvalidFormat);
     }
-    let table_end = ne + module_reference;
+    let table_end = ne
+        .checked_add(module_reference)
+        .ok_or(Error::Truncated)?
+        .min(image.len());
     let mut pos = at + 2;
     let mut blocks = Vec::new();
-    while pos + 2 <= table_end {
+    while pos + 8 <= table_end {
         let type_word = u16::from_le_bytes([image[pos], image[pos + 1]]);
         if type_word == 0 {
             break;
@@ -108,8 +115,12 @@ pub fn parse(image: &[u8]) -> Result<NeResources, Error> {
                 return Err(Error::InvalidFormat);
             }
             records.push(Record {
-                file_offset: offset_units << align,
-                byte_size: size_units << align,
+                file_offset: offset_units
+                    .checked_shl(align as u32)
+                    .ok_or(Error::InvalidFormat)?,
+                byte_size: size_units
+                    .checked_shl(align as u32)
+                    .ok_or(Error::InvalidFormat)?,
                 ordinal: id & 0x7FFF,
             });
             pos += 12;
@@ -120,16 +131,20 @@ pub fn parse(image: &[u8]) -> Result<NeResources, Error> {
     // Resident name table: the first entry is {length byte, module name}.
     let at = ne
         .checked_add(resident_name)
-        .filter(|&end| end + 1 <= image.len())
+        .filter(|&at| at < image.len())
         .ok_or(Error::Truncated)?;
     let module_len = image[at] as usize;
+    let name_start = at.checked_add(1).ok_or(Error::Truncated)?;
+    let name_end = name_start.checked_add(module_len).ok_or(Error::Truncated)?;
     let module_name = image
-        .get(at + 1..at + 1 + module_len)
+        .get(name_start..name_end)
         .ok_or(Error::Truncated)?
         .to_vec();
 
-    // Locate the name table: the single-record block whose slot parses as
-    // a valid entry chain.
+    // Locate the name table: the first block whose ordinal-1 slot parses
+    // as a valid entry chain. Assumption: only the name-table block yields
+    // a parseable chain; a crafted image could shadow it with an earlier
+    // block whose slot happens to parse.
     let names: Vec<NameEntry> = blocks
         .iter()
         .filter_map(|block| {
@@ -190,7 +205,12 @@ fn parse_name_table(slot: &[u8]) -> Result<Vec<NameEntry>, Error> {
         if total_len == 0 {
             break;
         }
-        if total_len < 8 || pos.checked_add(total_len).map(|end| end > slot.len()).unwrap_or(true) {
+        if total_len < 8
+            || pos
+                .checked_add(total_len)
+                .map(|end| end > slot.len())
+                .unwrap_or(true)
+        {
             return Err(Error::InvalidFormat);
         }
         let type_word = u16::from_le_bytes([slot[pos + 2], slot[pos + 3]]);
@@ -239,11 +259,134 @@ fn slot_slice<'a>(image: &'a [u8], record: &Record) -> Result<&'a [u8], Error> {
 }
 
 /// Trim a padded directory slot to the actual RIFF image (`8 + riff_size`).
+/// The declared size must fit the slot; a RIFF overrunning its directory
+/// entry is rejected rather than clamped.
 fn trimmed_riff(slot: &[u8]) -> Result<&[u8], Error> {
     if slot.len() < 12 || &slot[0..4] != b"RIFF" || &slot[8..12] != b"WAVE" {
         return Err(Error::InvalidMagic);
     }
     let riff_size = u32::from_le_bytes([slot[4], slot[5], slot[6], slot[7]]) as usize;
-    let end = (riff_size + 8).min(slot.len());
-    slot.get(..end).ok_or(Error::InvalidFormat)
+    let end = riff_size
+        .checked_add(8)
+        .filter(|&end| end <= slot.len())
+        .ok_or(Error::InvalidFormat)?;
+    Ok(&slot[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NE_BASE: usize = 0x40;
+    const RT: usize = NE_BASE + 0x40;
+    const RN: usize = RT + 48;
+    const WS: usize = RN + 16;
+    const RIFF_LEN: usize = 48;
+    const NT: usize = WS + RIFF_LEN;
+
+    fn put_u16(image: &mut [u8], at: usize, value: u16) {
+        image[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn synthetic_ne() -> Vec<u8> {
+        let samples = [0x11u8, 0x22, 0x33, 0x44];
+        let mut fmt = b"fmt ".to_vec();
+        fmt.extend_from_slice(&16u32.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&11025u32.to_le_bytes());
+        fmt.extend_from_slice(&11025u32.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&8u16.to_le_bytes());
+        let mut riff = b"RIFF".to_vec();
+        let body_len = 4 + fmt.len() + 8 + samples.len();
+        riff.extend_from_slice(&(body_len as u32).to_le_bytes());
+        riff.extend_from_slice(b"WAVE");
+        riff.extend_from_slice(&fmt);
+        riff.extend_from_slice(b"data");
+        riff.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&samples);
+        assert_eq!(riff.len(), RIFF_LEN);
+
+        let mut image = vec![0u8; NT + 32];
+        image[0x3C..NE_BASE].copy_from_slice(&(NE_BASE as u32).to_le_bytes());
+        image[NE_BASE] = b'N';
+        image[NE_BASE + 1] = b'E';
+        put_u16(&mut image, NE_BASE + 0x24, (RT - NE_BASE) as u16);
+        put_u16(&mut image, NE_BASE + 0x26, (RN - NE_BASE) as u16);
+        put_u16(&mut image, NE_BASE + 0x28, ((RT - NE_BASE) + 44) as u16);
+        put_u16(&mut image, RT + 2, 0xF005);
+        put_u16(&mut image, RT + 4, 1);
+        put_u16(&mut image, RT + 10, WS as u16);
+        put_u16(&mut image, RT + 12, RIFF_LEN as u16);
+        put_u16(&mut image, RT + 16, 0x8001);
+        put_u16(&mut image, RT + 22, 0x0003);
+        put_u16(&mut image, RT + 24, 1);
+        put_u16(&mut image, RT + 30, NT as u16);
+        put_u16(&mut image, RT + 32, 32);
+        put_u16(&mut image, RT + 36, 0x8001);
+        image[RN] = 8;
+        image[RN + 1..RN + 9].copy_from_slice(b"SCRNATIC");
+        image[WS..WS + riff.len()].copy_from_slice(&riff);
+        put_u16(&mut image, NT, 20);
+        put_u16(&mut image, NT + 2, 0xF005);
+        image[NT + 4] = 1;
+        image[NT + 5] = 0x80;
+        image[NT + 6..NT + 11].copy_from_slice(b"WAVE\0");
+        image[NT + 11..NT + 20].copy_from_slice(b"WAVESFX1\0");
+        image
+    }
+
+    #[test]
+    fn synthetic_image_extracts_one_wave() {
+        let resources = parse(&synthetic_ne()).unwrap();
+        assert_eq!(resources.module_name, b"SCRNATIC".to_vec());
+        assert_eq!(resources.names.len(), 1);
+        assert_eq!(resources.waves.len(), 1);
+        let wave = &resources.waves[0];
+        assert_eq!(wave.ordinal, 1);
+        assert_eq!(wave.name, b"WAVESFX1".to_vec());
+        assert!(wave::is_pcm(&wave.wave));
+        assert_eq!(wave.wave.data, vec![0x11, 0x22, 0x33, 0x44]);
+    }
+
+    #[test]
+    fn bad_magic_is_rejected() {
+        let mut image = synthetic_ne();
+        image[NE_BASE] = b'X';
+        assert_eq!(parse(&image), Err(Error::InvalidMagic));
+    }
+
+    #[test]
+    fn truncated_image_fails_without_panicking() {
+        // The module reference table bound used to run past the image end,
+        // so the block walk indexed out-of-bounds bytes.
+        let mut image = synthetic_ne();
+        image.truncate(RT + 30);
+        assert_eq!(parse(&image), Err(Error::Truncated));
+        let image = synthetic_ne();
+        assert!(parse(&image[..NT - 4]).is_err());
+    }
+
+    #[test]
+    fn oversized_align_is_rejected() {
+        let mut image = synthetic_ne();
+        put_u16(&mut image, NE_BASE + 0x32, 100);
+        put_u16(&mut image, RT, 100);
+        assert_eq!(parse(&image), Err(Error::InvalidFormat));
+    }
+
+    #[test]
+    fn align_word_mismatch_is_rejected() {
+        let mut image = synthetic_ne();
+        put_u16(&mut image, RT, 9);
+        assert_eq!(parse(&image), Err(Error::InvalidFormat));
+    }
+
+    #[test]
+    fn riff_size_overrunning_the_slot_is_rejected() {
+        let mut image = synthetic_ne();
+        image[WS + 4..WS + 8].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        assert_eq!(parse(&image), Err(Error::InvalidFormat));
+    }
 }

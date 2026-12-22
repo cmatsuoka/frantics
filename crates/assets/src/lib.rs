@@ -251,6 +251,10 @@ mod tests {
             assert_eq!(wave.wave.bits_per_sample, 8);
             assert!(!wave.wave.data.is_empty());
         }
+        // Spec inventory: 23 records with dense ordinals 1..=23.
+        let mut ordinals: Vec<u16> = resources.waves.iter().map(|w| w.ordinal).collect();
+        ordinals.sort_unstable();
+        assert_eq!(ordinals, (1..=23u16).collect::<Vec<u16>>());
     }
 
     #[test]
