@@ -14,6 +14,9 @@ use crate::Error;
 pub const SOURCE_DIR_MAX: usize = 80;
 pub const PASSWORD_MAX: usize = 40;
 
+/// Integer fields keep full `i32` parse results instead of the narrower
+/// `u8`/`u16` widths the format ultimately stores; consumers truncate on
+/// assignment, matching the original behavior.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ini {
     pub source_dir: Option<Vec<u8>>,
