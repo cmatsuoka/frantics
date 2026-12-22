@@ -12,6 +12,17 @@ pub trait ActorSink {
     fn fire(&mut self, slot: usize);
 }
 
+#[inline]
+fn reached(deadline: u32, now: u32) -> bool {
+    now.wrapping_sub(deadline) < 0x8000_0000
+}
+
+#[inline]
+fn strictly_before(a: u32, b: u32) -> bool {
+    let delta = b.wrapping_sub(a);
+    delta != 0 && delta < 0x8000_0000
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Actor {
     period: u32,
@@ -88,12 +99,12 @@ impl Clock {
             if !actor.active {
                 continue;
             }
-            while actor.due <= now {
+            while reached(actor.due, now) {
                 actor.due = actor.due.wrapping_add(actor.period);
                 sink.fire(slot);
             }
         }
-        while self.frame_clock < now {
+        while strictly_before(self.frame_clock, now) {
             self.frame_clock = self.frame_clock.wrapping_add(self.quantum);
         }
         self.now = now;
@@ -114,7 +125,7 @@ impl Timer {
 
     pub fn poll(&mut self, now: u32) -> u32 {
         let mut count = 0;
-        while self.next_due <= now {
+        while reached(self.next_due, now) {
             self.next_due = self.next_due.wrapping_add(TIMER_PERIOD_MS);
             count += 1;
         }
@@ -238,6 +249,44 @@ mod tests {
         assert_eq!(timer.poll(150), 1);
         assert_eq!(timer.poll(200), 1);
         assert_eq!(timer.poll(400), 4);
+    }
+
+    #[test]
+    fn actor_catch_up_crosses_wrap() {
+        let start = u32::MAX - 5;
+        let mut clock = Clock::new(start);
+        clock.set_actor(0, 10);
+        let mut trace = Trace::default();
+        run(&mut clock, &mut trace, start);
+        trace.firings.clear();
+        let now = start.wrapping_add(25);
+        run(&mut clock, &mut trace, now);
+        assert_eq!(trace.firings.len(), 3);
+        assert_eq!(clock.actors[0].due, start.wrapping_add(30));
+        run(&mut clock, &mut trace, start.wrapping_add(30));
+        assert_eq!(trace.firings.len(), 4);
+        assert_eq!(clock.actors[0].due, start.wrapping_add(40));
+    }
+
+    #[test]
+    fn frame_clock_advances_across_wrap() {
+        let start = u32::MAX - 3;
+        let mut clock = Clock::new(start);
+        let mut trace = Trace::default();
+        run(&mut clock, &mut trace, start);
+        let now = start.wrapping_add(25);
+        run(&mut clock, &mut trace, now);
+        assert_eq!(clock.frame_clock(), start.wrapping_add(28));
+        assert_eq!(clock.now(), now);
+    }
+
+    #[test]
+    fn timer_counts_slots_across_wrap() {
+        let start = u32::MAX - 100;
+        let mut timer = Timer::start(start);
+        assert_eq!(timer.poll(start.wrapping_add(49)), 0);
+        assert_eq!(timer.poll(start.wrapping_add(50)), 1);
+        assert_eq!(timer.poll(start.wrapping_add(200)), 3);
     }
 
     #[test]
