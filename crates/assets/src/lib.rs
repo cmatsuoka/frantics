@@ -295,23 +295,140 @@ mod tests {
     #[test]
     fn wave_reader_parses_pcm_layout() {
         let riff = synthetic_pcm_wave(&[12, 34, 56, 78, 90]);
+        let body_len = u32::from_le_bytes([riff[4], riff[5], riff[6], riff[7]]) as usize;
+        assert_eq!(body_len, riff.len() - 8);
         let wave = wave::parse(&riff).unwrap();
         assert!(wave::is_pcm(&wave));
-        assert_eq!((wave.format_tag, wave.channels, wave.sample_rate), (1, 1, 11025));
+        assert_eq!(
+            (wave.format_tag, wave.channels, wave.sample_rate),
+            (1, 1, 11025)
+        );
         assert_eq!(wave.bits_per_sample, 8);
         assert_eq!(wave.data, vec![12, 34, 56, 78, 90]);
         assert_eq!(
-            wave::parse(b"RIFX....").err(),
+            wave::parse(b"RIFX\x24\x00\x00\x00WAVE").err(),
             Some(Error::InvalidMagic)
         );
-        let bytes = b"RIFF".to_vec();
-        let mut no_fmt = bytes.clone();
+        assert_eq!(wave::parse(b"RIFF").err(), Some(Error::Truncated));
+        let mut no_fmt = b"RIFF".to_vec();
         no_fmt.extend_from_slice(&8u32.to_le_bytes());
         no_fmt.extend_from_slice(b"WAVE");
-        assert!(wave::parse(&no_fmt).is_err());
-        // Truncated after the full layout still yields a parsed header.
+        assert_eq!(wave::parse(&no_fmt).err(), Some(Error::InvalidFormat));
+        // A data chunk cut short by the buffer end is rejected, not clamped.
         let truncated = &riff[..riff.len() - 2];
-        assert!(wave::parse(truncated).is_ok());
+        assert_eq!(wave::parse(truncated).err(), Some(Error::Truncated));
+    }
+
+    fn fmt_payload(format_tag: u16, channels: u16, sample_rate: u32, bits: u16) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&format_tag.to_le_bytes());
+        payload.extend_from_slice(&channels.to_le_bytes());
+        payload.extend_from_slice(&sample_rate.to_le_bytes());
+        payload.extend_from_slice(&sample_rate.to_le_bytes());
+        payload.extend_from_slice(&1u16.to_le_bytes());
+        payload.extend_from_slice(&bits.to_le_bytes());
+        payload
+    }
+
+    fn wave_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut chunk = tag.to_vec();
+        chunk.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(payload);
+        if payload.len() & 1 == 1 {
+            chunk.push(0);
+        }
+        chunk
+    }
+
+    fn riff_wave(chunks: &[u8]) -> Vec<u8> {
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(chunks);
+        bytes
+    }
+
+    #[test]
+    fn wave_skips_unknown_chunks_and_walks_pad_bytes() {
+        let mut chunks = wave_chunk(b"junk", &[1, 2, 3]);
+        chunks.extend_from_slice(&wave_chunk(b"fmt ", &fmt_payload(1, 1, 22050, 8)));
+        chunks.extend_from_slice(&wave_chunk(b"LIST", b"hello"));
+        chunks.extend_from_slice(&wave_chunk(b"data", &[7, 8, 9]));
+        chunks.extend_from_slice(&wave_chunk(b"info", &[0xAA; 8]));
+        let full = riff_wave(&chunks);
+        let parsed = wave::parse(&full).unwrap();
+        assert_eq!((parsed.format_tag, parsed.sample_rate), (1, 22050));
+        assert_eq!(parsed.data, vec![7, 8, 9]);
+        // Truncation inside a trailing unknown chunk keeps the image.
+        let cut = &full[..full.len() - 4];
+        assert_eq!(wave::parse(cut).unwrap().data, vec![7, 8, 9]);
+    }
+
+    #[test]
+    fn wave_concatenates_multiple_data_chunks_in_order() {
+        let mut chunks = wave_chunk(b"data", &[1, 2]);
+        chunks.extend_from_slice(&wave_chunk(b"fmt ", &fmt_payload(1, 1, 11025, 8)));
+        chunks.extend_from_slice(&wave_chunk(b"data", &[3]));
+        let parsed = wave::parse(&riff_wave(&chunks)).unwrap();
+        assert_eq!(parsed.data, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn wave_rejects_a_second_fmt_chunk() {
+        let mut chunks = wave_chunk(b"fmt ", &fmt_payload(1, 1, 11025, 8));
+        chunks.extend_from_slice(&wave_chunk(b"fmt ", &fmt_payload(1, 2, 22050, 16)));
+        chunks.extend_from_slice(&wave_chunk(b"data", &[1]));
+        assert_eq!(
+            wave::parse(&riff_wave(&chunks)).err(),
+            Some(Error::InvalidFormat)
+        );
+    }
+
+    #[test]
+    fn wave_fmt_presence_ignores_the_format_tag() {
+        let chunks = wave_chunk(b"fmt ", &fmt_payload(0, 1, 11025, 8));
+        let parsed = wave::parse(&riff_wave(&chunks)).unwrap();
+        assert_eq!(parsed.format_tag, 0);
+        assert!(!wave::is_pcm(&parsed));
+    }
+
+    #[test]
+    fn wave_rejects_zero_channels() {
+        let chunks = wave_chunk(b"fmt ", &fmt_payload(1, 0, 11025, 8));
+        assert_eq!(
+            wave::parse(&riff_wave(&chunks)).err(),
+            Some(Error::InvalidFormat)
+        );
+    }
+
+    #[test]
+    fn wave_rejects_data_chunk_overrunning_the_bound() {
+        let mut chunks = wave_chunk(b"fmt ", &fmt_payload(1, 1, 11025, 8));
+        chunks.extend_from_slice(b"data");
+        chunks.extend_from_slice(&100u32.to_le_bytes());
+        chunks.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            wave::parse(&riff_wave(&chunks)).err(),
+            Some(Error::Truncated)
+        );
+    }
+
+    #[test]
+    fn wave_unknown_chunk_with_oversized_size_stops_the_walk() {
+        let mut chunks = wave_chunk(b"fmt ", &fmt_payload(1, 1, 11025, 8));
+        chunks.extend_from_slice(&wave_chunk(b"data", &[9, 8, 7]));
+        chunks.extend_from_slice(b"junk");
+        chunks.extend_from_slice(&u32::MAX.to_le_bytes());
+        let parsed = wave::parse(&riff_wave(&chunks)).unwrap();
+        assert!(wave::is_pcm(&parsed));
+        assert_eq!(parsed.data, vec![9, 8, 7]);
+
+        let mut bare = b"RIFF".to_vec();
+        bare.extend_from_slice(&12u32.to_le_bytes());
+        bare.extend_from_slice(b"WAVE");
+        bare.extend_from_slice(b"junk");
+        bare.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(wave::parse(&bare).err(), Some(Error::InvalidFormat));
     }
 
     fn synthetic_pcm_wave(samples: &[u8]) -> Vec<u8> {
@@ -326,13 +443,14 @@ mod tests {
         let mut data = b"data".to_vec();
         data.extend_from_slice(&(samples.len() as u32).to_le_bytes());
         data.extend_from_slice(samples);
-        let body_len = 12 + fmt.len() + data.len();
+        let body_len = 4 + fmt.len() + data.len();
         let mut bytes = Vec::with_capacity(8 + body_len);
         bytes.extend_from_slice(b"RIFF");
         bytes.extend_from_slice(&(body_len as u32).to_le_bytes());
         bytes.extend_from_slice(b"WAVE");
         bytes.extend_from_slice(&fmt);
         bytes.extend_from_slice(&data);
+        assert_eq!(bytes.len(), 8 + body_len);
         bytes
     }
 
