@@ -137,11 +137,13 @@ fn parse_int(value: &[u8]) -> i32 {
         if !b.is_ascii_digit() {
             break;
         }
-        result = result.saturating_mul(10).wrapping_add((b - b'0') as i32);
+        let digit = (b - b'0') as i32;
+        // Sign folds into the accumulator so "-2147483648" reaches i32::MIN.
+        result = if negative {
+            result.saturating_mul(10).saturating_sub(digit)
+        } else {
+            result.saturating_mul(10).saturating_add(digit)
+        };
     }
-    if negative {
-        -result
-    } else {
-        result
-    }
+    result
 }

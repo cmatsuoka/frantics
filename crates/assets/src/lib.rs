@@ -160,6 +160,22 @@ mod tests {
     }
 
     #[test]
+    fn ini_integers_saturate_instead_of_wrapping() {
+        let text = b"[ScreenSaver.ScreenAntics]\r\n\
+            Background=2147483648\r\n\
+            Clouds=-2147483648\r\n\
+            Waves=99999999999\r\n\
+            Sounds=-99999999999\r\n\
+            NumDays=-2147483647\r\n";
+        let ini = ini::parse(text).unwrap();
+        assert_eq!(ini.background, Some(i32::MAX));
+        assert_eq!(ini.clouds, Some(i32::MIN));
+        assert_eq!(ini.waves, Some(i32::MAX));
+        assert_eq!(ini.sounds, Some(i32::MIN));
+        assert_eq!(ini.num_days, Some(-2147483647));
+    }
+
+    #[test]
     fn vin_corpus_lists_the_shipped_patterns() {
         let (archive, _, _) = corpus_archive();
         let record = archive.get("FILES.VIN").unwrap();
