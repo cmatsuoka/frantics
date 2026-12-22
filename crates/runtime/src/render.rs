@@ -86,6 +86,18 @@ fn surface_len(width: i32, height: i32) -> Option<usize> {
     width.checked_mul(height)
 }
 
+fn valid_surface(width: i32, height: i32, len: usize) -> Option<Rect> {
+    if width <= 0 {
+        return None;
+    }
+    let rows = len / width as usize;
+    let valid_height = rows.min(height.max(0) as usize);
+    if valid_height == 0 {
+        return None;
+    }
+    Some(Rect::new(0, 0, width, valid_height as i32))
+}
+
 fn touched_rect(touched: Option<(i32, i32, i32, i32)>) -> Option<Rect> {
     let (x0, y0, x1, y1) = touched?;
     Some(Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1))
@@ -286,14 +298,15 @@ impl SceneBuffers {
             return;
         }
         let width = self.width;
+        let height = self.height;
         let source = source.index();
         let dest = dest.index();
         if source < dest {
             let (low, high) = self.planes.split_at_mut(dest);
-            copy_buffer(&low[source], &mut high[0], width, rect);
+            copy_buffer(&low[source], &mut high[0], width, height, rect);
         } else {
             let (low, high) = self.planes.split_at_mut(source);
-            copy_buffer(&high[0], &mut low[dest], width, rect);
+            copy_buffer(&high[0], &mut low[dest], width, height, rect);
         }
     }
 }
@@ -447,6 +460,12 @@ impl Render {
         else {
             return Ok(());
         };
+        let x8 = rect.x >> 3;
+        let w8 = (rect.x & 7).saturating_add(rect.w).saturating_add(7) >> 3;
+        if w8 == 0 {
+            return Ok(());
+        }
+        let rect = Rect::new(x8 << 3, rect.y, w8 << 3, rect.h);
         self.queue.queue(DrawOp { rect, ..op }, delay)
     }
 
@@ -475,28 +494,69 @@ impl Render {
         framebuffer: &mut crate::framebuffer::Framebuffer,
     ) {
         let width = self.buffers.width;
-        let fb_width = framebuffer.width as i32;
-        let fb_height = framebuffer.height as i32;
-        let Some(target) = rect.intersect(&Rect::new(0, 0, fb_width, fb_height)) else {
+        let plane = self.buffers.get(source);
+        let Some(plane_bounds) = valid_surface(width, self.buffers.height, plane.len()) else {
             return;
         };
-        let plane = self.buffers.get(source);
+        let fb_width = framebuffer.width as i32;
+        let Some(fb_bounds) = valid_surface(
+            fb_width,
+            framebuffer.height as i32,
+            framebuffer.pixels.len(),
+        ) else {
+            return;
+        };
+        let Some(target) = rect
+            .intersect(&plane_bounds)
+            .and_then(|rect| rect.intersect(&fb_bounds))
+        else {
+            return;
+        };
+        let width = width as usize;
+        let fb_width = fb_width as usize;
         for y in target.y..target.bottom() {
-            let src_row = y as usize * width as usize;
-            let dst_row = y as usize * fb_width as usize;
-            for x in target.x..target.right() {
-                framebuffer.pixels[dst_row + x as usize] = plane[src_row + x as usize] & PIXEL_MASK;
+            let y = y as usize;
+            let src_start = y * width + target.x as usize;
+            let dst_start = y * fb_width + target.x as usize;
+            let len = target.w as usize;
+            let (Some(src_row), Some(dst_row)) = (
+                plane.get(src_start..src_start + len),
+                framebuffer.pixels.get_mut(dst_start..dst_start + len),
+            ) else {
+                continue;
+            };
+            for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                *dst = src & PIXEL_MASK;
             }
         }
         framebuffer.mark_dirty(target);
     }
 }
 
-fn copy_buffer(src: &[u8], dst: &mut [u8], width: i32, rect: Rect) {
+fn copy_buffer(src: &[u8], dst: &mut [u8], width: i32, height: i32, rect: Rect) {
+    if width <= 0 {
+        return;
+    }
+    let width = width as usize;
+    let rows = (src.len() / width).min(dst.len() / width);
+    let valid_height = rows.min(height.max(0) as usize);
+    if valid_height == 0 {
+        return;
+    }
+    let Some(rect) = rect.intersect(&Rect::new(0, 0, width as i32, valid_height as i32)) else {
+        return;
+    };
     for y in rect.y..rect.bottom() {
-        let row = y as usize * width as usize;
-        for x in rect.x..rect.right() {
-            dst[row + x as usize] = src[row + x as usize] & PIXEL_MASK;
+        let row = y as usize * width;
+        let start = row + rect.x as usize;
+        let len = rect.w as usize;
+        let (Some(src_row), Some(dst_row)) =
+            (src.get(start..start + len), dst.get_mut(start..start + len))
+        else {
+            continue;
+        };
+        for (dst, src) in dst_row.iter_mut().zip(src_row) {
+            *dst = src & PIXEL_MASK;
         }
     }
 }
@@ -940,6 +1000,151 @@ mod tests {
             .unwrap();
         let mut framebuffer = crate::framebuffer::Framebuffer::new(10, 10, crate::palette::ZERO);
         render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
-        assert_eq!(framebuffer.dirty, vec![Rect::new(2, 3, 4, 4)]);
+        assert_eq!(framebuffer.dirty, vec![Rect::new(0, 3, 8, 4)]);
+    }
+
+    fn queued_ops(render: &Render) -> alloc::vec::Vec<DrawOp> {
+        render
+            .queue
+            .buckets
+            .iter()
+            .flatten()
+            .flat_map(|bucket| bucket.ops.iter().copied())
+            .collect()
+    }
+
+    #[test]
+    fn enqueue_expands_ops_to_eight_pixel_byte_columns() {
+        let mut render = Render::new(16, 8);
+        render
+            .enqueue(op(BufferId::Shown, BufferId::Compose, 3, 2, 4, 5), 0)
+            .unwrap();
+        render
+            .enqueue(op(BufferId::Shown, BufferId::Compose, 13, 0, 3, 1), 0)
+            .unwrap();
+        let mut ops = queued_ops(&render);
+        ops.sort_by_key(|op| (op.rect.y, op.rect.x));
+        assert_eq!(
+            ops,
+            vec![
+                op(BufferId::Shown, BufferId::Compose, 8, 0, 8, 1),
+                op(BufferId::Shown, BufferId::Compose, 0, 2, 8, 5),
+            ]
+        );
+    }
+
+    #[test]
+    fn flush_clamps_quantized_ops_at_a_partial_byte_plane_edge() {
+        let mut render = Render::new(10, 10);
+        let mut framebuffer = crate::framebuffer::Framebuffer::new(10, 10, crate::palette::ZERO);
+        fill_rect(
+            render.buffers.get_mut(BufferId::Shown),
+            10,
+            10,
+            &Clip::full(10, 10),
+            Rect::new(8, 0, 2, 1),
+            5,
+        );
+        render
+            .enqueue(op(BufferId::Shown, BufferId::Compose, 9, 0, 1, 1), 0)
+            .unwrap();
+        render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
+        assert_eq!(framebuffer.pixels[8], 5);
+        assert_eq!(framebuffer.pixels[9], 5);
+        assert_eq!(framebuffer.dirty, vec![Rect::new(8, 0, 2, 1)]);
+
+        fill_rect(
+            render.buffers.get_mut(BufferId::Background),
+            10,
+            10,
+            &Clip::full(10, 10),
+            Rect::new(8, 1, 2, 1),
+            7,
+        );
+        render
+            .enqueue(op(BufferId::Background, BufferId::Shown, 9, 1, 1, 1), 0)
+            .unwrap();
+        render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
+        let shown = render.buffers.get(BufferId::Shown);
+        assert_eq!(shown[10 + 8], 7);
+        assert_eq!(shown[10 + 9], 7);
+    }
+
+    #[test]
+    fn present_clamps_to_the_framebuffer_and_the_plane() {
+        let mut render = Render::new(10, 10);
+        fill_rect(
+            render.buffers.get_mut(BufferId::Shown),
+            10,
+            10,
+            &Clip::full(10, 10),
+            Rect::new(0, 0, 10, 10),
+            3,
+        );
+
+        let mut small = crate::framebuffer::Framebuffer::new(8, 5, crate::palette::ZERO);
+        render
+            .enqueue(op(BufferId::Shown, BufferId::Compose, 0, 0, 10, 10), 0)
+            .unwrap();
+        render.flush(&DEFAULT_FLUSH_ORDER, &mut small);
+        assert_eq!(small.dirty, vec![Rect::new(0, 0, 8, 5)]);
+        assert!(small.pixels.iter().all(|&pixel| pixel == 3));
+
+        let mut large = crate::framebuffer::Framebuffer::new(20, 15, crate::palette::ZERO);
+        render
+            .enqueue(op(BufferId::Shown, BufferId::Compose, 0, 0, 10, 10), 0)
+            .unwrap();
+        render.flush(&DEFAULT_FLUSH_ORDER, &mut large);
+        assert_eq!(large.dirty, vec![Rect::new(0, 0, 10, 10)]);
+        assert_eq!(large.pixels[0], 3);
+        assert_eq!(large.pixels[9 * 20 + 9], 3);
+        assert_eq!(large.pixels[10], 0);
+        assert_eq!(large.pixels[10 * 20], 0);
+    }
+
+    #[test]
+    fn flush_clamps_to_the_actual_plane_and_framebuffer_lengths() {
+        let mut render = Render::new(10, 10);
+        let shown = &mut render.buffers.planes[BufferId::Shown.index()];
+        for pixel in &mut shown[..50] {
+            *pixel = 4;
+        }
+        shown.truncate(50);
+        let mut framebuffer = crate::framebuffer::Framebuffer::new(10, 10, crate::palette::ZERO);
+        framebuffer.pixels.truncate(30);
+        render
+            .enqueue(op(BufferId::Shown, BufferId::Compose, 0, 0, 10, 10), 0)
+            .unwrap();
+        render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
+        assert_eq!(framebuffer.dirty, vec![Rect::new(0, 0, 10, 3)]);
+        assert!(framebuffer.pixels.iter().all(|&pixel| pixel == 4));
+    }
+
+    #[test]
+    fn flush_with_negative_buffer_dimensions_is_a_no_op() {
+        let mut render = Render::new(-4, 10);
+        render
+            .queue
+            .queue(op(BufferId::Shown, BufferId::Compose, 0, 0, 8, 8), 0)
+            .unwrap();
+        render
+            .queue
+            .queue(op(BufferId::Background, BufferId::Shown, 0, 0, 8, 8), 0)
+            .unwrap();
+        let mut framebuffer = crate::framebuffer::Framebuffer::new(10, 10, crate::palette::ZERO);
+        render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
+        assert!(framebuffer.dirty.is_empty());
+        assert_eq!(render.queue.pending(), 0);
+    }
+
+    #[test]
+    fn delayed_ops_are_excluded_from_overlap_until_aged() {
+        let mut queue = DrawQueue::new();
+        queue
+            .queue(op(BufferId::Shown, BufferId::Compose, 0, 0, 8, 8), 1)
+            .unwrap();
+        assert!(!queue.overlap(Rect::new(0, 0, 1, 1), BufferId::Shown, BufferId::Compose));
+        queue.age();
+        assert!(queue.overlap(Rect::new(0, 0, 1, 1), BufferId::Shown, BufferId::Compose));
     }
 }

@@ -203,7 +203,12 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(rect, opaque_bbox(frame, 50, 60, None));
-        assert_eq!(framebuffer.dirty, alloc::vec![rect]);
+        let x8 = rect.x >> 3;
+        let w8 = ((rect.x & 7) + rect.w + 7) >> 3;
+        assert_eq!(
+            framebuffer.dirty,
+            alloc::vec![Rect::new(x8 << 3, rect.y, w8 << 3, rect.h)]
+        );
         let mut checked_opaque = false;
         let mut checked_transparent = false;
         for sy in 0..frame.height as usize {
