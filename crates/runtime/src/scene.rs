@@ -27,17 +27,11 @@ pub fn compose_backdrop(
         background[dst..dst + width as usize].copy_from_slice(row);
     }
     let full = Rect::new(0, 0, width, height);
+    render
+        .buffers
+        .copy(BufferId::Background, BufferId::Shown, full);
     let saved = render.clip;
     render.clip = Clip::full(width, height);
-    render.enqueue(
-        DrawOp {
-            rect: full,
-            source: BufferId::Background,
-            dest: BufferId::Shown,
-            mode: MODE_PRESENT,
-        },
-        0,
-    )?;
     render.enqueue(
         DrawOp {
             rect: full,
