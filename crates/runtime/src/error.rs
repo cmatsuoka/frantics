@@ -10,6 +10,7 @@ pub enum Error {
     OutOfBounds,
     BudgetExceeded,
     PaletteCacheFull,
+    SelectionEmpty,
 }
 
 impl From<AssetError> for Error {
