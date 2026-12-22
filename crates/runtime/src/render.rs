@@ -16,8 +16,8 @@ impl Clip {
         Self {
             left: 0,
             top: 0,
-            right: width - 1,
-            bottom: height - 1,
+            right: width.saturating_sub(1),
+            bottom: height.saturating_sub(1),
             enabled: false,
         }
     }
@@ -43,8 +43,8 @@ impl Clip {
     pub fn reset(&mut self, width: i32, height: i32) {
         self.left = 0;
         self.top = 0;
-        self.right = width - 1;
-        self.bottom = height - 1;
+        self.right = width.saturating_sub(1);
+        self.bottom = height.saturating_sub(1);
         self.enabled = false;
     }
 
@@ -157,19 +157,19 @@ pub fn copy_rect(
         return None;
     }
     let clipped = clip.clamp(dst_rect, width, height)?;
-    let offset_x = src_x + (clipped.x - dst_rect.x);
-    let offset_y = src_y + (clipped.y - dst_rect.y);
+    let offset_x = src_x as i64 + (clipped.x as i64 - dst_rect.x as i64);
+    let offset_y = src_y as i64 + (clipped.y as i64 - dst_rect.y as i64);
     let mut touched: Option<(i32, i32, i32, i32)> = None;
     for y in 0..clipped.h {
-        let sy = offset_y + y;
-        if sy < 0 || sy >= src_height {
+        let sy = offset_y + y as i64;
+        if sy < 0 || sy >= src_height as i64 {
             continue;
         }
         let dst_row = (clipped.y + y) as usize * width as usize;
         let src_row = sy as usize * src_width as usize;
         for x in 0..clipped.w {
-            let sx = offset_x + x;
-            if sx < 0 || sx >= src_width {
+            let sx = offset_x + x as i64;
+            if sx < 0 || sx >= src_width as i64 {
                 continue;
             }
             let px = clipped.x + x;
@@ -201,25 +201,25 @@ pub fn blit_sprite(
     let clipped = clip.clamp(dest, width, height)?;
     let mut touched: Option<(i32, i32, i32, i32)> = None;
     for dy in 0..clipped.h {
-        let local_y = clipped.y - y + dy;
+        let local_y = clipped.y as i64 - y as i64 + dy as i64;
         let sy = if flags.mirror_y {
-            sprite.height - 1 - local_y
+            sprite.height as i64 - 1 - local_y
         } else {
             local_y
         };
-        if sy < 0 || sy >= sprite.height {
+        if sy < 0 || sy >= sprite.height as i64 {
             continue;
         }
         let dst_row = (clipped.y + dy) as usize * width as usize;
         let src_row = sy as usize * sprite.width as usize;
         for dx in 0..clipped.w {
-            let local_x = clipped.x - x + dx;
+            let local_x = clipped.x as i64 - x as i64 + dx as i64;
             let sx = if flags.mirror_x {
-                sprite.width - 1 - local_x
+                sprite.width as i64 - 1 - local_x
             } else {
                 local_x
             };
-            if sx < 0 || sx >= sprite.width {
+            if sx < 0 || sx >= sprite.width as i64 {
                 continue;
             }
             let source = sprite.pixels[src_row + sx as usize] & PIXEL_MASK;
@@ -734,6 +734,39 @@ mod tests {
             fill_rect(&mut short, 10, 10, &clip, Rect::new(0, 0, 5, 5), 3),
             None
         );
+        let sprite = SourceImage {
+            width: 2,
+            height: 2,
+            pixels: &[1, 2, 3, 4],
+        };
+        assert_eq!(
+            blit_sprite(
+                &mut short,
+                10,
+                10,
+                &clip,
+                sprite,
+                0,
+                0,
+                BlitFlags::default()
+            ),
+            None
+        );
+        assert_eq!(
+            copy_rect(
+                &mut short,
+                10,
+                10,
+                &clip,
+                Rect::new(0, 0, 4, 4),
+                &[1; 16],
+                4,
+                4,
+                0,
+                0
+            ),
+            None
+        );
         let mut dst = vec![0u8; 100];
         let bad_sprite = SourceImage {
             width: 2,
@@ -768,6 +801,191 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn negative_and_overflowing_dimensions_are_rejected() {
+        let clip = Clip::full(4, 4);
+        let mut dst = vec![0u8; 16];
+        let sprite = SourceImage {
+            width: 1,
+            height: 1,
+            pixels: &[1],
+        };
+        for (width, height) in [(-4, 4), (4, -4), (i32::MIN, 1), (i32::MAX, i32::MAX)] {
+            assert_eq!(
+                fill_rect(&mut dst, width, height, &clip, Rect::new(0, 0, 1, 1), 1),
+                None
+            );
+            assert_eq!(
+                blit_sprite(
+                    &mut dst,
+                    width,
+                    height,
+                    &clip,
+                    sprite,
+                    0,
+                    0,
+                    BlitFlags::default()
+                ),
+                None
+            );
+            assert_eq!(
+                copy_rect(
+                    &mut dst,
+                    width,
+                    height,
+                    &clip,
+                    Rect::new(0, 0, 1, 1),
+                    &[2],
+                    1,
+                    1,
+                    0,
+                    0
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            copy_rect(
+                &mut dst,
+                4,
+                4,
+                &clip,
+                Rect::new(0, 0, 1, 1),
+                &[2],
+                -1,
+                1,
+                0,
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            copy_rect(
+                &mut dst,
+                4,
+                4,
+                &clip,
+                Rect::new(0, 0, 1, 1),
+                &[2],
+                1,
+                -1,
+                0,
+                0
+            ),
+            None
+        );
+        let bad_width = SourceImage {
+            width: -1,
+            height: 1,
+            pixels: &[1],
+        };
+        let bad_height = SourceImage {
+            width: 1,
+            height: -1,
+            pixels: &[1],
+        };
+        let overflowing = SourceImage {
+            width: i32::MAX,
+            height: i32::MAX,
+            pixels: &[1],
+        };
+        for bad in [bad_width, bad_height, overflowing] {
+            assert_eq!(
+                blit_sprite(&mut dst, 4, 4, &clip, bad, 0, 0, BlitFlags::default()),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn clip_full_and_reset_saturate_extreme_dimensions() {
+        let mut clip = Clip::full(i32::MIN, i32::MIN);
+        assert_eq!(clip.left, 0);
+        assert_eq!(clip.top, 0);
+        assert_eq!(clip.right, i32::MIN);
+        assert_eq!(clip.bottom, i32::MIN);
+        assert!(!clip.enabled);
+        let full = Clip::full(i32::MAX, 0);
+        assert_eq!(full.right, i32::MAX - 1);
+        assert_eq!(full.bottom, -1);
+        clip.set_corners(1, 2, 3, 4);
+        clip.reset(i32::MIN, i32::MIN);
+        assert_eq!(clip.left, 0);
+        assert_eq!(clip.top, 0);
+        assert_eq!(clip.right, i32::MIN);
+        assert_eq!(clip.bottom, i32::MIN);
+        assert!(!clip.enabled);
+    }
+
+    #[test]
+    fn copy_rect_handles_extreme_source_offsets_with_partial_clipping() {
+        let clip = Clip::full(4, 4);
+        let src = [1u8; 16];
+        let mut dst = vec![0u8; 16];
+        let partial = Rect::new(-2, -2, 4, 4);
+        assert_eq!(
+            copy_rect(
+                &mut dst,
+                4,
+                4,
+                &clip,
+                partial,
+                &src,
+                4,
+                4,
+                i32::MAX,
+                i32::MAX
+            ),
+            None
+        );
+        assert_eq!(
+            copy_rect(
+                &mut dst,
+                4,
+                4,
+                &clip,
+                partial,
+                &src,
+                4,
+                4,
+                i32::MAX - 2,
+                i32::MAX - 2
+            ),
+            None
+        );
+        assert_eq!(
+            copy_rect(
+                &mut dst,
+                4,
+                4,
+                &clip,
+                partial,
+                &src,
+                4,
+                4,
+                i32::MIN,
+                i32::MIN
+            ),
+            None
+        );
+        assert_eq!(
+            copy_rect(
+                &mut dst,
+                4,
+                4,
+                &clip,
+                Rect::new(0, 0, 10, 10),
+                &src,
+                4,
+                4,
+                i32::MAX,
+                0
+            ),
+            None
+        );
+        assert!(dst.iter().all(|&pixel| pixel == 0));
     }
 
     #[test]

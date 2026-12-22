@@ -44,7 +44,12 @@ impl Rect {
         if right <= x || bottom <= y {
             None
         } else {
-            Some(Rect::new(x, y, right - x, bottom - y))
+            Some(Rect::new(
+                x,
+                y,
+                right.saturating_sub(x),
+                bottom.saturating_sub(y),
+            ))
         }
     }
 
@@ -61,7 +66,7 @@ impl Rect {
         } else {
             other.bottom()
         };
-        Rect::new(x, y, right - x, bottom - y)
+        Rect::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
     }
 
     pub fn touches_or_overlaps(&self, other: &Rect) -> bool {
@@ -131,5 +136,15 @@ mod tests {
         assert_eq!(dirty.len(), 2);
         merge_dirty(&mut dirty, Rect::new(15, 0, 20, 10), bounds);
         assert_eq!(dirty, alloc::vec![Rect::new(0, 0, 40, 10)]);
+    }
+
+    #[test]
+    fn union_saturates_overflowing_spans() {
+        let a = Rect::new(i32::MIN, 0, 1, 1);
+        let b = Rect::new(0, 0, i32::MAX, 1);
+        assert_eq!(a.union(&b), Rect::new(i32::MIN, 0, i32::MAX, 1));
+        let c = Rect::new(-2, 0, 2, 1);
+        let d = Rect::new(0, 0, i32::MAX, 1);
+        assert_eq!(c.union(&d), Rect::new(-2, 0, i32::MAX, 1));
     }
 }

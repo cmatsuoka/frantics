@@ -41,7 +41,7 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
     use antics_assets::archive::Archive;
-    use antics_assets::bmp::BitmapSet;
+    use antics_assets::bmp::{BitmapSet, Frame};
     use antics_assets::pal::Palette;
     use antics_assets::scr::Scr;
 
@@ -105,6 +105,30 @@ mod tests {
         }
     }
 
+    fn opaque_bbox(frame: &Frame, x: i32, y: i32) -> Rect {
+        let mut x0 = i32::MAX;
+        let mut y0 = i32::MAX;
+        let mut x1 = i32::MIN;
+        let mut y1 = i32::MIN;
+        for sy in 0..frame.height as i32 {
+            for sx in 0..frame.width as i32 {
+                if frame.pixels[(sy * frame.width as i32 + sx) as usize] == 0 {
+                    continue;
+                }
+                let px = x + sx;
+                let py = y + sy;
+                if px < 0 || py < 0 || px >= 640 || py >= 480 {
+                    continue;
+                }
+                x0 = x0.min(px);
+                y0 = y0.min(py);
+                x1 = x1.max(px);
+                y1 = y1.max(py);
+            }
+        }
+        Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+    }
+
     #[test]
     fn m2_composed_scene_visual_gate() {
         let archive = load_archive();
@@ -148,18 +172,23 @@ mod tests {
         scene::compose_backdrop(&mut render, &mut framebuffer, &night).unwrap();
         framebuffer.dirty_clear();
         for (index, frame) in set.frames.iter().take(6).enumerate() {
+            let x = 40 + index as i32 * 70;
+            let y = 120 + index as i32 * 20;
             let rect = scene::compose_sprite(
                 &mut render,
                 &mut framebuffer,
                 frame,
-                40 + index as i32 * 70,
-                120 + index as i32 * 20,
+                x,
+                y,
                 render::BlitFlags::default(),
             )
             .unwrap()
             .unwrap();
+            assert_eq!(rect, opaque_bbox(frame, x, y));
             assert!(!rect.is_empty());
-            assert!(rect.x >= 0 && rect.y >= 0);
+            assert!(rect.x >= x && rect.y >= y);
+            assert!(rect.right() <= x + frame.width as i32);
+            assert!(rect.bottom() <= y + frame.height as i32);
             assert!(rect.right() <= 640 && rect.bottom() <= 480);
         }
         let image = visual::Image {

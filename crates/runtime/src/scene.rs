@@ -54,6 +54,14 @@ pub fn compose_sprite(
     y: i32,
     flags: BlitFlags,
 ) -> Result<Option<Rect>, Error> {
+    let frame_width = usize::from(frame.width);
+    let frame_height = usize::from(frame.height);
+    if frame_width == 0
+        || frame_height == 0
+        || frame_width.checked_mul(frame_height) != Some(frame.pixels.len())
+    {
+        return Err(Error::InvalidInput);
+    }
     let source = SourceImage {
         width: frame.width as i32,
         height: frame.height as i32,
@@ -61,6 +69,12 @@ pub fn compose_sprite(
     };
     let width = render.buffers.width;
     let height = render.buffers.height;
+    let plane_len = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)));
+    if width <= 0 || height <= 0 || plane_len != Some(render.buffers.get(BufferId::Shown).len()) {
+        return Err(Error::InvalidInput);
+    }
     let clip = render.clip;
     let Some(rect) = blit_sprite(
         render.buffers.get_mut(BufferId::Shown),
@@ -247,5 +261,65 @@ mod tests {
         .unwrap();
         let expected = opaque_bbox(frame, 60, 60, Some(Rect::new(0, 0, 100, 100)));
         assert_eq!(rect, expected);
+    }
+
+    #[test]
+    fn malformed_sprite_frame_is_rejected_without_mutating_state() {
+        let mut render = Render::new(8, 8);
+        let mut framebuffer = Framebuffer::new(8, 8, ZERO);
+        let shown_before = render.buffers.get(BufferId::Shown).to_vec();
+        let bad = Frame {
+            width: 2,
+            height: 2,
+            pixels: alloc::vec![1, 2, 3],
+        };
+        assert_eq!(
+            compose_sprite(
+                &mut render,
+                &mut framebuffer,
+                &bad,
+                0,
+                0,
+                BlitFlags::default()
+            ),
+            Err(Error::InvalidInput)
+        );
+        assert_eq!(render.buffers.get(BufferId::Shown), shown_before.as_slice());
+        assert!(framebuffer.dirty.is_empty());
+        assert_eq!(render.queue.pending(), 0);
+
+        let empty = Frame {
+            width: 0,
+            height: 2,
+            pixels: alloc::vec![],
+        };
+        assert_eq!(
+            compose_sprite(
+                &mut render,
+                &mut framebuffer,
+                &empty,
+                0,
+                0,
+                BlitFlags::default()
+            ),
+            Err(Error::InvalidInput)
+        );
+
+        let valid = Frame {
+            width: 2,
+            height: 1,
+            pixels: alloc::vec![1, 2],
+        };
+        assert_eq!(
+            compose_sprite(
+                &mut render,
+                &mut framebuffer,
+                &valid,
+                0,
+                0,
+                BlitFlags::default()
+            ),
+            Ok(Some(Rect::new(0, 0, 2, 1)))
+        );
     }
 }
