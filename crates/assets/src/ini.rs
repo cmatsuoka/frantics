@@ -38,7 +38,8 @@ pub struct Ini {
 pub fn parse(text: &[u8]) -> Result<Ini, Error> {
     let mut ini = Ini::default();
     let mut in_section = false;
-    for line in split_lines(text) {
+    let lines = Lines { text, pos: 0 };
+    for line in lines {
         let line = trim_blanks(line);
         if line.is_empty() || line[0] == b';' {
             continue;
@@ -92,26 +93,38 @@ pub fn parse(text: &[u8]) -> Result<Ini, Error> {
     Ok(ini)
 }
 
-fn split_lines(text: &[u8]) -> Vec<&[u8]> {
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    for (end, &b) in text.iter().enumerate() {
-        if b == b'\n' {
-            lines.push(line_end(text, start, end));
-            start = end + 1;
-        }
-    }
-    if start < text.len() {
-        lines.push(line_end(text, start, text.len()));
-    }
-    lines
+/// Yields lines separated by `b'\n'`, stripping one trailing `b'\r'` from
+/// every line; a final line without `'\n'` is yielded while bytes remain.
+struct Lines<'a> {
+    text: &'a [u8],
+    pos: usize,
 }
 
-fn line_end(text: &[u8], start: usize, end: usize) -> &[u8] {
-    if end > start && text[end - 1] == b'\r' {
-        &text[start..end - 1]
-    } else {
-        &text[start..end]
+impl<'a> Iterator for Lines<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.pos;
+        if start >= self.text.len() {
+            return None;
+        }
+        let end = match self.text[start..].iter().position(|&b| b == b'\n') {
+            Some(offset) => {
+                self.pos = start + offset + 1;
+                start + offset
+            }
+            None => {
+                self.pos = self.text.len();
+                self.text.len()
+            }
+        };
+        // The guard keeps empty lines (`end == start`) from indexing before
+        // the line, which would underflow at position 0.
+        Some(if end > start && self.text[end - 1] == b'\r' {
+            &self.text[start..end - 1]
+        } else {
+            &self.text[start..end]
+        })
     }
 }
 

@@ -257,6 +257,19 @@ mod tests {
     }
 
     #[test]
+    fn ini_lines_split_on_lf_and_accept_unterminated_final_line() {
+        let text = b"[ScreenSaver.ScreenAntics]\nStartTime=900\n\r\r\nBackground=1";
+        let ini = ini::parse(text).unwrap();
+        assert_eq!(ini.start_time, Some(900));
+        assert_eq!(ini.background, Some(1));
+        assert_eq!(ini::parse(b"").unwrap(), Ini::default());
+        // An unterminated final line still loses one trailing '\r'.
+        let text = b"[ScreenSaver.ScreenAntics]\nSourceDir=C:\\castaway\r";
+        let ini = ini::parse(text).unwrap();
+        assert_eq!(ini.source_dir.as_deref(), Some(b"C:\\castaway".as_slice()));
+    }
+
+    #[test]
     fn vin_corpus_lists_the_shipped_patterns() {
         let (archive, _, _) = corpus_archive();
         let record = archive.get("FILES.VIN").unwrap();
