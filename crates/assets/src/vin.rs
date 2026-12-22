@@ -7,70 +7,75 @@ use alloc::vec::Vec;
 use crate::Error;
 
 /// Parse the manifest payload into pattern lines. Every line (including
-/// the last) must be CRLF-terminated; lines are lowercase `*` wildcard
-/// basename patterns (no leading separator characters).
+/// the last) must be CRLF-terminated and non-empty, holding a lowercase
+/// ASCII filename pattern without CR/LF.
+///
+/// An empty payload is invalid. Bytes that run out before a CRLF yield
+/// [`Error::Truncated`]; a bare LF or a CR not followed by LF yields
+/// [`Error::InvalidFormat`].
 pub fn parse(payload: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+    if payload.is_empty() {
+        return Err(Error::InvalidFormat);
+    }
     let mut lines = Vec::new();
     let mut pos = 0usize;
     while pos < payload.len() {
-        let Some(carriage) = payload[pos..].iter().position(|&b| b == b'\r').map(|i| pos + i) else {
-            return Err(Error::InvalidFormat);
+        let rest = &payload[pos..];
+        let carriage = rest.iter().position(|&b| b == b'\r');
+        let line_feed = rest.iter().position(|&b| b == b'\n');
+        let carriage = match (carriage, line_feed) {
+            (Some(carriage), Some(line_feed)) if line_feed < carriage => {
+                return Err(Error::InvalidFormat);
+            }
+            (Some(carriage), _) => pos + carriage,
+            (None, Some(_)) => return Err(Error::InvalidFormat),
+            (None, None) => return Err(Error::Truncated),
         };
-        let Some(line_feed) = payload[pos..].iter().position(|&b| b == b'\n').map(|i| pos + i) else {
-            return Err(Error::InvalidFormat);
-        };
-        if carriage + 1 != line_feed {
-            return Err(Error::InvalidFormat);
+        match payload.get(carriage + 1) {
+            Some(b'\n') => {}
+            Some(_) => return Err(Error::InvalidFormat),
+            None => return Err(Error::Truncated),
         }
         validate_pattern(&payload[pos..carriage])?;
         lines.push(payload[pos..carriage].to_vec());
-        pos = line_feed + 1;
+        pos = carriage + 2;
     }
     Ok(lines)
 }
 
-/// Match a lowercased record name against a manifest pattern (`*`
-/// wildcards anywhere in the pattern).
+/// Match a record name against a manifest pattern. `*` matches any run of
+/// bytes and `?` any single byte; literal bytes compare case-insensitively.
 pub fn matches(pattern: &[u8], name: &[u8]) -> bool {
-    pattern.eq_ignore_ascii_case(name)
-        || wildcard_match(pattern, 0, name, 0)
+    wildcard_match(pattern, name)
 }
 
-fn wildcard_match(pattern: &[u8], mut p: usize, name: &[u8], mut n: usize) -> bool {
-    while p < pattern.len() {
-        match pattern[p] {
-            b'*' => {
-                // Collapse consecutive stars; try every suffix position.
-                while p < pattern.len() && pattern[p] == b'*' {
-                    p += 1;
-                }
-                if p == pattern.len() {
-                    return true;
-                }
-                for next in n..=name.len() {
-                    if wildcard_match(pattern, p, name, next) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            b'?' => {
-                if n >= name.len() {
-                    return false;
-                }
-                p += 1;
-                n += 1;
-            }
-            byte => {
-                if n >= name.len() || name[n].to_ascii_lowercase() != byte.to_ascii_lowercase() {
-                    return false;
-                }
-                p += 1;
-                n += 1;
-            }
+fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
+    let mut p = 0usize;
+    let mut n = 0usize;
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some(p);
+            mark = n;
+            p += 1;
+        } else if p < pattern.len()
+            && (pattern[p] == b'?' || pattern[p].eq_ignore_ascii_case(&name[n]))
+        {
+            p += 1;
+            n += 1;
+        } else if let Some(star) = star {
+            p = star + 1;
+            mark += 1;
+            n = mark;
+        } else {
+            return false;
         }
     }
-    n == name.len()
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 fn validate_pattern(line: &[u8]) -> Result<(), Error> {
@@ -78,14 +83,113 @@ fn validate_pattern(line: &[u8]) -> Result<(), Error> {
         return Err(Error::InvalidFormat);
     }
     for &byte in line {
-        if byte == b'*'
-            || byte == b'?'
-            || byte == b'.'
-            || (byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        {
-            continue;
+        let printable = byte == b' ' || byte.is_ascii_graphic();
+        if !printable || byte.is_ascii_uppercase() {
+            return Err(Error::InvalidFormat);
         }
-        return Err(Error::InvalidFormat);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multiple_lines() {
+        assert_eq!(
+            parse(b"intro.scr\r\nocean*.scr\r\n"),
+            Ok(vec![b"intro.scr".to_vec(), b"ocean*.scr".to_vec()])
+        );
+        assert_eq!(parse(b"*.ads\r\n"), Ok(vec![b"*.ads".to_vec()]));
+    }
+
+    #[test]
+    fn accepts_underscore_and_dash() {
+        assert_eq!(parse(b"mj_amb.bmp\r\n"), Ok(vec![b"mj_amb.bmp".to_vec()]));
+        assert_eq!(parse(b"a-b.c\r\n"), Ok(vec![b"a-b.c".to_vec()]));
+    }
+
+    #[test]
+    fn empty_payload_is_invalid() {
+        assert_eq!(parse(b""), Err(Error::InvalidFormat));
+    }
+
+    #[test]
+    fn empty_line_is_invalid() {
+        assert_eq!(parse(b"\r\n"), Err(Error::InvalidFormat));
+        assert_eq!(parse(b"abc\r\n\r\n"), Err(Error::InvalidFormat));
+    }
+
+    #[test]
+    fn uppercase_is_invalid() {
+        assert_eq!(parse(b"ABC.bmp\r\n"), Err(Error::InvalidFormat));
+        assert_eq!(parse(b"abc.BMP\r\n"), Err(Error::InvalidFormat));
+    }
+
+    #[test]
+    fn non_printable_is_invalid() {
+        assert_eq!(parse(b"abc\x01\r\n"), Err(Error::InvalidFormat));
+        assert_eq!(parse(b"abc\x7f\r\n"), Err(Error::InvalidFormat));
+        assert_eq!(parse(b"abc\xff\r\n"), Err(Error::InvalidFormat));
+    }
+
+    #[test]
+    fn bare_lf_is_invalid() {
+        assert_eq!(parse(b"abc\n"), Err(Error::InvalidFormat));
+        assert_eq!(parse(b"abc\ndef\r\n"), Err(Error::InvalidFormat));
+    }
+
+    #[test]
+    fn cr_not_followed_by_lf_is_invalid() {
+        assert_eq!(parse(b"abc\r\r\n"), Err(Error::InvalidFormat));
+        assert_eq!(parse(b"abc\rx\r\n"), Err(Error::InvalidFormat));
+    }
+
+    #[test]
+    fn missing_crlf_is_truncated() {
+        assert_eq!(parse(b"abc"), Err(Error::Truncated));
+        assert_eq!(parse(b"abc\r"), Err(Error::Truncated));
+        assert_eq!(parse(b"abc\r\nxy"), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn star_matches_any_run() {
+        assert!(matches(b"*.ads", b"fishing.ads"));
+        assert!(matches(b"ocean*.scr", b"ocean02.scr"));
+        assert!(matches(b"*", b""));
+        assert!(matches(b"*", b"anything"));
+        assert!(matches(b"a*b*c", b"axxbyyc"));
+        assert!(matches(b"**", b"abc"));
+    }
+
+    #[test]
+    fn question_matches_one_byte() {
+        assert!(matches(b"?", b"a"));
+        assert!(!matches(b"?", b"ab"));
+        assert!(!matches(b"?", b""));
+        assert!(matches(b"a?c", b"abc"));
+    }
+
+    #[test]
+    fn empty_pattern_and_name() {
+        assert!(matches(b"", b""));
+        assert!(!matches(b"", b"a"));
+        assert!(!matches(b"a", b""));
+        assert!(matches(b"*", b""));
+    }
+
+    #[test]
+    fn non_match() {
+        assert!(!matches(b"abc", b"abd"));
+        assert!(!matches(b"abc", b"abcd"));
+        assert!(!matches(b"a*c", b"ab"));
+    }
+
+    #[test]
+    fn matching_is_case_insensitive() {
+        assert!(matches(b"intro.scr", b"INTRO.SCR"));
+        assert!(matches(b"OCEAN*.SCR", b"ocean02.scr"));
+        assert!(matches(b"*.ads", b"Fishing.Ads"));
+    }
 }
