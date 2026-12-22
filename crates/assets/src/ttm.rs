@@ -25,6 +25,8 @@ pub const DEFAULT_PAGE_COUNT: u16 = 330;
 
 const K_PROBE: usize = 6;
 const K_DEEP: usize = 64;
+/// Stack budget for nested n1 probe recursion; shipped streams stay below it.
+const MAX_PROBE_DEPTH: usize = 256;
 const RESOURCE_FORM: u16 = 0x1111;
 const SK_WORD_2012: u16 = 0x2012;
 const ARRAY_AF1F: u16 = 0xAF1F;
@@ -188,6 +190,7 @@ struct Walker<'a> {
     grid: Option<usize>,
     /// Probe outcomes by start position (`0` unknown, `1` true, `2` false).
     probe_memo: Vec<u8>,
+    depth_overflow: bool,
 }
 
 impl<'a> Walker<'a> {
@@ -218,6 +221,7 @@ impl<'a> Walker<'a> {
             seven,
             grid,
             probe_memo: vec![0; t3.len() + 1],
+            depth_overflow: false,
         }
     }
 
@@ -297,6 +301,17 @@ impl<'a> Walker<'a> {
     /// Depth-limited clean-parse probe: success when a TERM is acted, the
     /// depth of records parses, or the stream ends exactly after a record.
     fn probe(&mut self, pos: usize) -> bool {
+        self.probe_at(pos, 0)
+    }
+
+    fn probe_at(&mut self, pos: usize, depth: usize) -> bool {
+        if self.depth_overflow {
+            return false;
+        }
+        if depth > MAX_PROBE_DEPTH {
+            self.depth_overflow = true;
+            return false;
+        }
         if pos >= self.probe_memo.len() {
             return true;
         }
@@ -304,14 +319,14 @@ impl<'a> Walker<'a> {
             1 => true,
             2 => false,
             _ => {
-                let result = self.probe0(pos);
+                let result = self.probe0(pos, depth);
                 self.probe_memo[pos] = if result { 1 } else { 2 };
                 result
             }
         }
     }
 
-    fn probe0(&mut self, mut pos: usize) -> bool {
+    fn probe0(&mut self, mut pos: usize, depth: usize) -> bool {
         let len = self.len();
         let mut records = 0;
         while records < K_PROBE && pos < len {
@@ -325,7 +340,7 @@ impl<'a> Walker<'a> {
             if opcode == TERM_EXACT || is_variant(self.t3, pos) {
                 return true;
             }
-            let Some(end) = self.step(opcode, pos) else {
+            let Some(end) = self.step(opcode, pos, depth) else {
                 return false;
             };
             pos = end;
@@ -505,7 +520,7 @@ impl<'a> Walker<'a> {
 
     /// Probe-mode record stepping: nested n1 width selection with the
     /// recursive probe. Returns `None` for a probe failure condition.
-    fn step(&mut self, opcode: u16, pos: usize) -> Option<usize> {
+    fn step(&mut self, opcode: u16, pos: usize, depth: usize) -> Option<usize> {
         let len = self.len();
         let lo = opcode & 0xF;
         match lo {
@@ -518,8 +533,8 @@ impl<'a> Walker<'a> {
                 let end = if pos + 5 > len {
                     self.advance(pos, 4, Some((pos, pos + 4)))
                 } else {
-                    let ok4 = self.probe(pos + 4);
-                    let ok5 = self.probe(pos + 5);
+                    let ok4 = self.probe_at(pos + 4, depth + 1);
+                    let ok5 = self.probe_at(pos + 5, depth + 1);
                     let default = if operand >> 8 != 0 { 5 } else { 4 };
                     let width = if ok4 && !ok5 {
                         4
@@ -611,6 +626,9 @@ impl<'a> Walker<'a> {
         let mut pages: Vec<TtmPage> = Vec::new();
         let mut current: Vec<TtmRecord> = Vec::new();
         while page < self.n {
+            if self.depth_overflow {
+                return Err(Error::InvalidFormat);
+            }
             while pos < len && self.eligible(pos, false) {
                 pos += 1;
             }
@@ -702,7 +720,7 @@ impl<'a> Walker<'a> {
                 }
             }
         }
-        if pos != len {
+        if self.depth_overflow || pos != len {
             return Err(Error::InvalidFormat);
         }
         Ok(pages)
@@ -729,5 +747,25 @@ impl<'a> Walker<'a> {
             pos += 4;
         }
         Ok(pairs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::leaf;
+
+    #[test]
+    fn deeply_nested_n1_fails_instead_of_overflowing() {
+        let mut stream = Vec::new();
+        for _ in 0..(64 * 1024) {
+            stream.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        }
+        let payload = chunk::encode(&[
+            leaf(*b"VER:", VERSION.to_vec()),
+            leaf(*b"PAG:", vec![1, 0]),
+            leaf(*b"TT3:", stream),
+        ]);
+        assert_eq!(Ttm::parse(&payload), Err(Error::InvalidFormat));
     }
 }
