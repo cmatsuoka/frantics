@@ -1,4 +1,4 @@
-use alloc::string::String;
+use alloc::vec::Vec;
 
 use antics_assets::ini::{self, Ini};
 
@@ -6,12 +6,12 @@ use crate::error::Error;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
-    pub source_dir: String,
+    pub source_dir: Vec<u8>,
     pub background: bool,
     pub clouds: bool,
     pub waves: bool,
     pub sounds: bool,
-    pub password: String,
+    pub password: Vec<u8>,
     pub num_days: u8,
     pub introduction: u8,
     pub current_year: u16,
@@ -23,12 +23,12 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            source_dir: String::new(),
+            source_dir: Vec::new(),
             background: true,
             clouds: true,
             waves: true,
             sounds: true,
-            password: String::new(),
+            password: Vec::new(),
             num_days: 1,
             introduction: 1,
             current_year: 0,
@@ -103,12 +103,12 @@ mod tests {
     fn reads_the_shipped_settings_file() {
         let text = corpus::read("SCRANTIC.INI");
         let settings = Settings::parse(&text).unwrap();
-        assert_eq!(settings.source_dir, "C:\\");
+        assert_eq!(settings.source_dir, b"C:\\".to_vec());
         assert!(settings.background);
         assert!(settings.clouds);
         assert!(settings.waves);
         assert!(settings.sounds);
-        assert_eq!(settings.password, "");
+        assert_eq!(settings.password, b"".to_vec());
         assert_eq!(settings.num_days, 1);
         assert_eq!(settings.introduction, 1);
         assert_eq!(settings.current_year, 2021);

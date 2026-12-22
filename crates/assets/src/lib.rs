@@ -132,12 +132,12 @@ mod tests {
     fn ini_corpus_reads_shipped_values() {
         let text = corpus::read("SCRANTIC.INI");
         let ini = ini::parse(&text).unwrap();
-        assert_eq!(ini.source_dir.as_deref(), Some("C:\\"));
+        assert_eq!(ini.source_dir.as_deref(), Some(b"C:\\".as_slice()));
         assert_eq!(ini.background, Some(1));
         assert_eq!(ini.clouds, Some(1));
         assert_eq!(ini.waves, Some(1));
         assert_eq!(ini.sounds, Some(1));
-        assert_eq!(ini.password.as_deref(), Some(""));
+        assert_eq!(ini.password.as_deref(), Some(b"".as_slice()));
         assert_eq!(ini.num_days, Some(1));
         assert_eq!(ini.introduction, Some(1));
         assert_eq!(ini.current_year, Some(2021));
@@ -173,6 +173,39 @@ mod tests {
         assert_eq!(ini.waves, Some(i32::MAX));
         assert_eq!(ini.sounds, Some(i32::MIN));
         assert_eq!(ini.num_days, Some(-2147483647));
+    }
+
+    #[test]
+    fn ini_strings_keep_raw_bytes_and_truncate_by_length() {
+        let long = b"X".repeat(100);
+        let mut text = b"[ScreenSaver.ScreenAntics]\r\nSourceDir=".to_vec();
+        text.extend_from_slice(&long);
+        text.extend_from_slice(b"\r\n");
+        let ini = ini::parse(&text).unwrap();
+        assert_eq!(
+            ini.source_dir.as_deref().unwrap().len(),
+            ini::SOURCE_DIR_MAX - 1
+        );
+        assert_eq!(
+            ini.source_dir.as_deref().unwrap(),
+            &long[..ini::SOURCE_DIR_MAX - 1]
+        );
+
+        // ANSI-codepage bytes survive unchanged (lossy conversion would yield U+FFFD).
+        let ini = ini::parse(b"[ScreenSaver.ScreenAntics]\r\nPassword=caf\xe9\r\n").unwrap();
+        assert_eq!(ini.password.as_deref(), Some(b"caf\xe9".as_slice()));
+
+        // Truncation mid-UTF-8-sequence keeps the raw prefix bytes as-is.
+        let mut value = vec![b'x'; ini::PASSWORD_MAX - 2];
+        value.extend_from_slice("世".as_bytes()); // 3-byte sequence, cut after 1 byte
+        let mut text = b"[ScreenSaver.ScreenAntics]\r\nPassword=".to_vec();
+        text.extend_from_slice(&value);
+        text.extend_from_slice(b"\r\n");
+        let ini = ini::parse(&text).unwrap();
+        let password = ini.password.as_deref().unwrap();
+        let mut expected = vec![b'x'; ini::PASSWORD_MAX - 2];
+        expected.push("世".as_bytes()[0]);
+        assert_eq!(password, &expected);
     }
 
     #[test]

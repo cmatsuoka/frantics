@@ -6,7 +6,6 @@
 //! caller's default in place, expressed by `Option` fields. Reading only:
 //! the writer side ships with the editor support.
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::Error;
@@ -17,12 +16,12 @@ pub const PASSWORD_MAX: usize = 40;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ini {
-    pub source_dir: Option<String>,
+    pub source_dir: Option<Vec<u8>>,
     pub background: Option<i32>,
     pub clouds: Option<i32>,
     pub waves: Option<i32>,
     pub sounds: Option<i32>,
-    pub password: Option<String>,
+    pub password: Option<Vec<u8>>,
     pub num_days: Option<i32>,
     pub introduction: Option<i32>,
     pub current_year: Option<i32>,
@@ -122,8 +121,10 @@ fn trim_ascii(line: &[u8]) -> &[u8] {
     line
 }
 
-fn copy_string(value: &[u8], max: usize) -> String {
-    String::from_utf8_lossy(&value[..max.saturating_sub(1).min(value.len())]).into_owned()
+/// Copies at most `max - 1` bytes verbatim, mirroring the C reader's fixed
+/// ANSI buffer; raw bytes are kept even when they are not valid UTF-8.
+fn copy_string(value: &[u8], max: usize) -> Vec<u8> {
+    value[..max.saturating_sub(1).min(value.len())].to_vec()
 }
 
 /// Optional sign, decimal digits until the first non-digit, saturating.
