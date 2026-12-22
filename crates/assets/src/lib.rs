@@ -209,6 +209,54 @@ mod tests {
     }
 
     #[test]
+    fn ini_keys_match_case_insensitively() {
+        let text = b"[ScreenSaver.ScreenAntics]\r\nstarttime=900\r\nSOUNDS=0\r\nsourceDir=C:\\\r\n";
+        let ini = ini::parse(text).unwrap();
+        assert_eq!(ini.start_time, Some(900));
+        assert_eq!(ini.sounds, Some(0));
+        assert_eq!(ini.source_dir.as_deref(), Some(b"C:\\".as_slice()));
+    }
+
+    #[test]
+    fn ini_blanks_around_equals_are_stripped() {
+        let text = b"[ScreenSaver.ScreenAntics]\r\nStartTime \t= 900\r\n";
+        let ini = ini::parse(text).unwrap();
+        assert_eq!(ini.start_time, Some(900));
+    }
+
+    #[test]
+    fn ini_unparseable_lines_are_skipped() {
+        let text = b"[ScreenSaver.ScreenAntics]\r\nbroken\r\nStartTime=900\r\n";
+        let ini = ini::parse(text).unwrap();
+        assert_eq!(ini.start_time, Some(900));
+        assert_eq!(ini.background, None);
+    }
+
+    #[test]
+    fn ini_duplicate_keys_first_wins() {
+        let text = b"[ScreenSaver.ScreenAntics]\r\nBackground=1\r\nBackground=0\r\n\
+                    SourceDir=a\r\nSourceDir=b\r\n";
+        let ini = ini::parse(text).unwrap();
+        assert_eq!(ini.background, Some(1));
+        assert_eq!(ini.source_dir.as_deref(), Some(b"a".as_slice()));
+    }
+
+    #[test]
+    fn ini_section_header_with_trailing_content_activates() {
+        let text = b"[ScreenSaver.ScreenAntics] ; comment\r\nBackground=0\r\n";
+        let ini = ini::parse(text).unwrap();
+        assert_eq!(ini.background, Some(0));
+    }
+
+    #[test]
+    fn ini_semicolon_inside_values_is_literal() {
+        let ini = ini::parse(b"[ScreenSaver.ScreenAntics]\r\nPassword= ;secret\r\n").unwrap();
+        assert_eq!(ini.password.as_deref(), Some(b";secret".as_slice()));
+        let ini = ini::parse(b"[ScreenSaver.ScreenAntics]\r\nPassword=a;b\r\n").unwrap();
+        assert_eq!(ini.password.as_deref(), Some(b"a;b".as_slice()));
+    }
+
+    #[test]
     fn vin_corpus_lists_the_shipped_patterns() {
         let (archive, _, _) = corpus_archive();
         let record = archive.get("FILES.VIN").unwrap();

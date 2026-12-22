@@ -131,7 +131,8 @@ mod tests {
     }
 
     #[test]
-    fn invalid_ini_reports_an_asset_error() {
-        assert!(Settings::parse(b"[ScreenSaver.ScreenAntics]\r\nbroken\r\n").is_err());
+    fn garbage_lines_are_ignored_and_defaults_kept() {
+        let settings = Settings::parse(b"[ScreenSaver.ScreenAntics]\r\nbroken\r\n").unwrap();
+        assert_eq!(settings, Settings::default());
     }
 }

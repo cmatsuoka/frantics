@@ -30,47 +30,63 @@ pub struct Ini {
     pub start_time: Option<i32>,
 }
 
-/// Parse INI text. Keys inside other sections are ignored; whole-line
-/// `;` comments and blank lines are skipped; keys are matched exactly
-/// (the reader's key set is fixed and cased).
+/// Parse INI text following Windows profile-file semantics: keys match
+/// case-insensitively, blanks around `=` are stripped, a `;` only starts a
+/// comment at the beginning of a line, the first occurrence of a key wins,
+/// and unparseable lines inside the section are ignored. Keys inside other
+/// sections are ignored; comment lines and blank lines are skipped.
 pub fn parse(text: &[u8]) -> Result<Ini, Error> {
     let mut ini = Ini::default();
     let mut in_section = false;
     for line in split_lines(text) {
-        let line = trim_ascii(line);
-        if line.is_empty() {
+        let line = trim_blanks(line);
+        if line.is_empty() || line[0] == b';' {
             continue;
         }
         if line[0] == b'[' {
-            in_section = trim_ascii(&line[1..])
-                .strip_suffix(b"]")
-                .map(|name| name.eq_ignore_ascii_case(b"ScreenSaver.ScreenAntics"))
-                .unwrap_or(false);
+            // The section name runs up to the first ']'; trailing content
+            // after it is ignored.
+            in_section = match line.iter().position(|&b| b == b']') {
+                Some(end) => {
+                    trim_blanks(&line[1..end]).eq_ignore_ascii_case(b"ScreenSaver.ScreenAntics")
+                }
+                None => false,
+            };
             continue;
         }
         if !in_section {
             continue;
         }
         let Some(key_end) = line.iter().position(|&b| b == b'=') else {
-            return Err(Error::InvalidFormat);
+            continue;
         };
-        let key = &line[..key_end];
-        // Profile-file semantics: value blanks are stripped before use.
-        let value = trim_ascii(&line[key_end + 1..]);
-        match key {
-            b"SourceDir" => ini.source_dir = Some(copy_string(value, SOURCE_DIR_MAX)),
-            b"Background" => ini.background = Some(parse_int(value)),
-            b"Clouds" => ini.clouds = Some(parse_int(value)),
-            b"Waves" => ini.waves = Some(parse_int(value)),
-            b"Sounds" => ini.sounds = Some(parse_int(value)),
-            b"Password" => ini.password = Some(copy_string(value, PASSWORD_MAX)),
-            b"NumDays" => ini.num_days = Some(parse_int(value)),
-            b"Introduction" => ini.introduction = Some(parse_int(value)),
-            b"CurrentYear" => ini.current_year = Some(parse_int(value)),
-            b"CurrentMonth" => ini.current_month = Some(parse_int(value)),
-            b"CurrentDay" => ini.current_day = Some(parse_int(value)),
-            b"StartTime" => ini.start_time = Some(parse_int(value)),
-            _ => {}
+        let key = trim_blanks(&line[..key_end]);
+        let value = trim_blanks(&line[key_end + 1..]);
+        // First occurrence wins: each field is only assigned while still None.
+        if ini.source_dir.is_none() && key.eq_ignore_ascii_case(b"SourceDir") {
+            ini.source_dir = Some(copy_string(value, SOURCE_DIR_MAX));
+        } else if ini.background.is_none() && key.eq_ignore_ascii_case(b"Background") {
+            ini.background = Some(parse_int(value));
+        } else if ini.clouds.is_none() && key.eq_ignore_ascii_case(b"Clouds") {
+            ini.clouds = Some(parse_int(value));
+        } else if ini.waves.is_none() && key.eq_ignore_ascii_case(b"Waves") {
+            ini.waves = Some(parse_int(value));
+        } else if ini.sounds.is_none() && key.eq_ignore_ascii_case(b"Sounds") {
+            ini.sounds = Some(parse_int(value));
+        } else if ini.password.is_none() && key.eq_ignore_ascii_case(b"Password") {
+            ini.password = Some(copy_string(value, PASSWORD_MAX));
+        } else if ini.num_days.is_none() && key.eq_ignore_ascii_case(b"NumDays") {
+            ini.num_days = Some(parse_int(value));
+        } else if ini.introduction.is_none() && key.eq_ignore_ascii_case(b"Introduction") {
+            ini.introduction = Some(parse_int(value));
+        } else if ini.current_year.is_none() && key.eq_ignore_ascii_case(b"CurrentYear") {
+            ini.current_year = Some(parse_int(value));
+        } else if ini.current_month.is_none() && key.eq_ignore_ascii_case(b"CurrentMonth") {
+            ini.current_month = Some(parse_int(value));
+        } else if ini.current_day.is_none() && key.eq_ignore_ascii_case(b"CurrentDay") {
+            ini.current_day = Some(parse_int(value));
+        } else if ini.start_time.is_none() && key.eq_ignore_ascii_case(b"StartTime") {
+            ini.start_time = Some(parse_int(value));
         }
     }
     Ok(ini)
@@ -99,14 +115,13 @@ fn line_end(text: &[u8], start: usize, end: usize) -> &[u8] {
     }
 }
 
-/// Strip blanks; a leading `;` comment line collapses to empty.
-fn trim_ascii(line: &[u8]) -> &[u8] {
+/// Strip spaces and tabs from both ends. A `;` inside the slice is literal;
+/// comment lines are detected by the caller after leading blanks.
+fn trim_blanks(line: &[u8]) -> &[u8] {
     let mut line = line;
     while let Some((&first, rest)) = line.split_first() {
         if first == b' ' || first == b'\t' {
             line = rest;
-        } else if first == b';' {
-            return &[];
         } else {
             break;
         }
