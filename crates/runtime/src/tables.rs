@@ -469,7 +469,9 @@ impl Tables {
     pub fn with_blob(blob: Option<&[u8]>) -> Result<Self, Error> {
         let mut tables = Self::shipped_default();
         if let Some(blob) = blob {
-            tables.merge(&Self::parse(blob)?);
+            if !blob.is_empty() {
+                tables.merge(&Self::parse(blob)?);
+            }
         }
         Ok(tables)
     }
@@ -483,7 +485,11 @@ impl Tables {
             return Err(Error::InvalidTables);
         }
         let count = u16::from_le_bytes([blob[6], blob[7]]) as usize;
+        if count > (blob.len() - HEADER_LEN) / SECTION_HEADER_LEN {
+            return Err(Error::InvalidTables);
+        }
         let mut sections: Vec<Section> = Vec::with_capacity(count);
+        let mut tags: Vec<[u8; 4]> = Vec::with_capacity(count);
         let mut cursor = HEADER_LEN;
         for _ in 0..count {
             let header_end = cursor
@@ -508,9 +514,7 @@ impl Tables {
             if end > blob.len() {
                 return Err(Error::InvalidTables);
             }
-            if sections.iter().any(|section| section.tag == tag) {
-                return Err(Error::InvalidTables);
-            }
+            tags.push(tag);
             sections.push(Section {
                 tag,
                 data: blob[header_end..end].to_vec(),
@@ -520,20 +524,29 @@ impl Tables {
         if cursor != blob.len() {
             return Err(Error::InvalidTables);
         }
+        tags.sort_unstable();
+        if tags.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(Error::InvalidTables);
+        }
         Ok(Self { sections })
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut ordered = self.sections.clone();
         ordered.sort_by(|a, b| a.tag.cmp(&b.tag));
+        // Container limits: sections beyond u16::MAX and data beyond u32::MAX
+        // are truncated on encode; shipped and edited packs stay well within
+        // both limits.
+        let count = u16::try_from(ordered.len()).unwrap_or(u16::MAX) as usize;
         let mut out = Vec::with_capacity(HEADER_LEN);
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
-        out.extend_from_slice(&(ordered.len() as u16).to_le_bytes());
-        for section in &ordered {
+        out.extend_from_slice(&(count as u16).to_le_bytes());
+        for section in ordered.iter().take(count) {
+            let len = u32::try_from(section.data.len()).unwrap_or(u32::MAX) as usize;
             out.extend_from_slice(&section.tag);
-            out.extend_from_slice(&(section.data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&section.data);
+            out.extend_from_slice(&(len as u32).to_le_bytes());
+            out.extend_from_slice(&section.data[..len]);
         }
         out
     }
@@ -594,14 +607,41 @@ mod tests {
 
     #[test]
     fn parses_unknown_sections_and_round_trips_canonically() {
-        let bytes = blob(&[(TAG_DEFAULT_PALETTE, &[1, 2, 3]), (*b"ZZZZ", &[9])]);
+        let bytes = blob(&[(*b"ZZZZ", &[9]), (TAG_DEFAULT_PALETTE, &[1, 2, 3])]);
         let tables = Tables::parse(&bytes).unwrap();
         assert_eq!(tables.section(TAG_DEFAULT_PALETTE), Some(&[1, 2, 3][..]));
         assert_eq!(tables.section(*b"ZZZZ"), Some(&[9][..]));
         assert_eq!(tables.section(*b"NONE"), None);
         let encoded = tables.encode();
-        assert_eq!(Tables::parse(&encoded).unwrap(), tables);
         assert_eq!(encoded[8..12], *b"DPAL");
+        assert_eq!(encoded[19..23], *b"ZZZZ");
+        let reparsed = Tables::parse(&encoded).unwrap();
+        assert_eq!(reparsed.encode(), encoded);
+        assert_eq!(reparsed.section(TAG_DEFAULT_PALETTE), Some(&[1, 2, 3][..]));
+        assert_eq!(reparsed.section(*b"ZZZZ"), Some(&[9][..]));
+    }
+
+    #[test]
+    fn parses_zero_section_header_and_round_trips() {
+        let bytes = blob(&[]);
+        let tables = Tables::parse(&bytes).unwrap();
+        assert!(tables.is_empty());
+        assert_eq!(tables.encode(), bytes);
+    }
+
+    #[test]
+    fn rejects_truncated_section_header() {
+        let mut bytes = blob(&[]);
+        bytes[6] = 1;
+        assert_eq!(Tables::parse(&bytes), Err(Error::InvalidTables));
+    }
+
+    #[test]
+    fn rejects_count_larger_than_the_blob_can_hold() {
+        let mut bytes = blob(&[]);
+        bytes[6] = 0xff;
+        bytes[7] = 0xff;
+        assert_eq!(Tables::parse(&bytes), Err(Error::InvalidTables));
     }
 
     #[test]
@@ -653,7 +693,10 @@ mod tests {
     fn empty_blob_selects_the_built_in_defaults() {
         let tables = Tables::with_blob(None).unwrap();
         assert_eq!(tables, Tables::shipped_default());
-        assert_eq!(Tables::with_blob(Some(&[])), Err(Error::InvalidTables));
+        assert_eq!(
+            Tables::with_blob(Some(&[])).unwrap(),
+            Tables::shipped_default()
+        );
         let defaults = Tables::shipped_default();
         assert_eq!(defaults.section(TAG_RECIPE_POOL).unwrap().len(), 80 * 17);
         assert_eq!(defaults.section(TAG_TRANSITION_MATRIX).unwrap().len(), 72);
