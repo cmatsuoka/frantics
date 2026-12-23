@@ -537,7 +537,7 @@ fn frame_valid(frame: &Frame) -> bool {
     frame.width != 0 && frame.height != 0 && len == frame.pixels.len()
 }
 
-fn blit_raw(
+pub(crate) fn blit_raw(
     render: &mut Render,
     dest: BufferId,
     frame: &Frame,
@@ -575,7 +575,7 @@ fn blit_raw(
     )
 }
 
-fn enqueue_present(render: &mut Render, rect: Rect) -> Result<(), Error> {
+pub(crate) fn enqueue_present(render: &mut Render, rect: Rect) -> Result<(), Error> {
     render.enqueue(
         DrawOp {
             rect,
@@ -587,7 +587,7 @@ fn enqueue_present(render: &mut Render, rect: Rect) -> Result<(), Error> {
     )
 }
 
-fn enqueue_copy(
+pub(crate) fn enqueue_copy(
     render: &mut Render,
     rect: Rect,
     source: BufferId,
@@ -1684,6 +1684,16 @@ impl Ambient {
         let result = self.holiday_pass_inner(&assets, render, forced);
         self.assets = Some(assets);
         result
+    }
+
+    /// Runs the foam/splash detail pass over a rectangle in the given
+    /// plane. The wipe animator uses it without the effect-mode wrapper.
+    pub fn detail_at(&mut self, render: &mut Render, dest: BufferId, rect: Rect, effect: bool) {
+        let Some(assets) = self.assets.take() else {
+            return;
+        };
+        detail_pass(self, &assets, render, dest, rect, effect);
+        self.assets = Some(assets);
     }
 
     fn holiday_pass_inner(

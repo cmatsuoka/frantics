@@ -1,9 +1,15 @@
-use crate::ambient::{Ambient, AmbientTables, SceneBuildOutcome, SceneModes};
+use antics_assets::bmp::BitmapSet;
+
+use crate::ambient::{
+    blit_raw, enqueue_copy, enqueue_present, Ambient, AmbientTables, SceneBuildOutcome,
+    SceneLayout, SceneModes,
+};
+use crate::dirty::Rect;
 use crate::error::Error;
 use crate::framebuffer::{self, Framebuffer};
 use crate::host::{self, AssetSource};
 use crate::palette;
-use crate::render::{self, Render};
+use crate::render::{self, BlitFlags, BufferId, DrawOp, Render, MODE_PRESENT};
 use crate::resource;
 use crate::scene;
 use crate::schedule::{Recipe, Scheduler, WipeEntry, MASK_ALL};
@@ -28,6 +34,7 @@ pub struct Runtime {
     master: Master,
     clock: time::Clock,
     sounds: SoundQueue,
+    wipe_objects: Option<BitmapSet>,
     ran_playlist: bool,
     rebuilds: u32,
     steps: u32,
@@ -66,6 +73,7 @@ impl Runtime {
             master: Master::default(),
             clock: time::Clock::new(0),
             sounds,
+            wipe_objects: None,
             ran_playlist: false,
             rebuilds: 0,
             steps: 0,
@@ -73,8 +81,8 @@ impl Runtime {
     }
 
     /// Runs the startup sequence: palette install, intro background, clock
-    /// and actor registration, then the sprite-table preload (the scene
-    /// build's first call preloads only).
+    /// and actor registration, the sprite-table preload (the scene build's
+    /// first call preloads only), and the wipe object table load.
     pub fn init(&mut self, source: &dyn AssetSource, wall: &dyn host::Clock) -> Result<(), Error> {
         self.framebuffer.palette = resource::load_palette(source, "JOHNCAST.PAL")?;
         let intro = resource::load_scene(source, "INTRO.SCR")?;
@@ -92,6 +100,7 @@ impl Runtime {
             &mut self.framebuffer,
             &mut self.master,
         )?;
+        self.wipe_objects = Some(resource::load_bitmap(source, "JOHNWALK.BMP")?);
         Ok(())
     }
 
@@ -169,12 +178,12 @@ impl Runtime {
                     }
                 }
                 if let Some(entry) = self.scheduler.tick_wipe(&mut self.master) {
-                    self.draw_wipe(entry);
+                    self.draw_wipe(entry)?;
                 }
                 break;
             }
             if let Some(entry) = self.scheduler.tick_wipe(&mut self.master) {
-                self.draw_wipe(entry);
+                self.draw_wipe(entry)?;
             }
             if self.master.cooldown != 0 {
                 break;
@@ -239,9 +248,50 @@ impl Runtime {
         Ok(())
     }
 
-    fn draw_wipe(&mut self, _entry: WipeEntry) {
-        // The curtain sprite needs the wipe object table and its anchor,
-        // resolved separately; band and scene state already advanced here.
+    /// Draws the wipe row's curtain sprite: the row table's `obj_index`
+    /// selects a frame of the shared wipe object table, positioned at the
+    /// scene origin plus the entry offset. The sprite composites over the
+    /// object layer with the detail pass run over the full frame rect;
+    /// the frame region is presented immediately and again one flush
+    /// later, while the object layer is restored from the background
+    /// underlay — so the sprite shows for one frame and the restored
+    /// region is published on the next.
+    fn draw_wipe(&mut self, entry: WipeEntry) -> Result<(), Error> {
+        let Some(objects) = self.wipe_objects.as_ref() else {
+            return Ok(());
+        };
+        // The original only NULL-tests the entry; out-of-range indices
+        // usually read zero and draw nothing, so a bounds skip matches.
+        let Some(frame) = objects.frames.get(entry.obj_index as usize) else {
+            return Ok(());
+        };
+        let origin = self.ambient.scene_origin;
+        let x = origin.0 + i32::from(entry.dx);
+        let y = origin.1 + i32::from(entry.dy);
+        let flags = BlitFlags {
+            mirror_x: entry.mirror,
+            ..BlitFlags::default()
+        };
+        let rect = Rect::new(x, y, i32::from(frame.width), i32::from(frame.height));
+        let _ = blit_raw(&mut self.render, BufferId::Shown, frame, x, y, flags);
+        self.ambient
+            .detail_at(&mut self.render, BufferId::Shown, rect, false);
+        enqueue_present(&mut self.render, rect)?;
+        self.render.enqueue(
+            DrawOp {
+                rect,
+                source: BufferId::Shown,
+                dest: BufferId::Compose,
+                mode: MODE_PRESENT,
+            },
+            1,
+        )?;
+        enqueue_copy(
+            &mut self.render,
+            rect,
+            BufferId::Background,
+            BufferId::Shown,
+        )
     }
 
     pub fn framebuffer(&self) -> &Framebuffer {
@@ -329,13 +379,20 @@ impl Runtime {
     pub fn scene_modes(&self) -> &SceneModes {
         &self.ambient.modes
     }
+
+    pub fn last_layout(&self) -> Option<&SceneLayout> {
+        self.ambient.last_layout()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ambient::Backdrop;
     use crate::corpus;
     use crate::host::{Date, Hm};
+    use crate::schedule::time_seed;
+    use crate::visual;
     use antics_assets::archive::Archive;
 
     struct TestSource<'a>(&'a Archive);
@@ -385,11 +442,15 @@ mod tests {
     }
 
     fn boot() -> (Archive, FixedWall, Runtime) {
+        boot_at(Hm::new(14, 45))
+    }
+
+    fn boot_at(hm: Hm) -> (Archive, FixedWall, Runtime) {
         let archive = load_archive();
         let wall = FixedWall {
             now: 1_000,
             date: Date::new(2026, 12, 20),
-            hm: Hm::new(14, 45),
+            hm,
         };
         let mut runtime = Runtime::new(shipped_settings()).unwrap();
         runtime.init(&TestSource(&archive), &wall).unwrap();
@@ -521,5 +582,154 @@ mod tests {
         // activation, replacing the all-ones default.
         assert_eq!(runtime.scene_modes().placement_mask, 2);
         assert!((COOLDOWN_MIN..=COOLDOWN_MIN + COOLDOWN_RANGE - 1).contains(&runtime.cooldown()));
+    }
+
+    fn dump(runtime: &Runtime, name: &str) {
+        let framebuffer = runtime.framebuffer();
+        let image = visual::Image {
+            width: u32::from(framebuffer.width),
+            height: u32::from(framebuffer.height),
+            pixels: &framebuffer.pixels,
+            palette: &framebuffer.palette,
+        };
+        let encoded = visual::encode_bmp(&image).unwrap();
+        let path = visual::write_bmp("m3", name, &image).unwrap();
+        assert_eq!(visual::read(&path).unwrap(), encoded);
+        visual::write_ppm("m3", name, &image).unwrap();
+    }
+
+    #[test]
+    fn curtain_sprites_draw_into_the_framebuffer() {
+        let (archive, mut wall, mut runtime) = boot();
+        let source = TestSource(&archive);
+        advance(&mut runtime, &source, &mut wall, 50);
+
+        let objects = runtime.wipe_objects.as_ref().expect("wipe table loaded");
+        assert!(
+            objects.frames.len() > 32,
+            "the wipe object table covers every shipped obj_index"
+        );
+        let index = objects
+            .frames
+            .iter()
+            .position(|frame| frame.pixels.iter().any(|&pixel| pixel != 0))
+            .expect("some visible frame");
+        let frame = &objects.frames[index];
+        let (frame_width, frame_height) = (i32::from(frame.width), i32::from(frame.height));
+        // Anchor the entry at a fixed on-canvas point regardless of origin.
+        let origin = runtime.ambient.scene_origin;
+        let entry = WipeEntry {
+            obj_index: index as u16,
+            mirror: false,
+            dx: (320 - origin.0) as i16,
+            dy: (240 - origin.1) as i16,
+        };
+
+        let framebuffer = runtime.framebuffer_mut();
+        framebuffer.dirty_clear();
+        framebuffer.pixels.fill(0);
+        let before = framebuffer.pixels.clone();
+
+        runtime.draw_wipe(entry).unwrap();
+        let Runtime {
+            render,
+            framebuffer,
+            ..
+        } = &mut runtime;
+        render.flush(&render::DEFAULT_FLUSH_ORDER, framebuffer);
+        assert_ne!(
+            framebuffer.pixels, before,
+            "curtain sprite changed the framebuffer"
+        );
+        assert!(
+            !framebuffer.dirty.is_empty(),
+            "curtain sprite marked dirty rects"
+        );
+
+        // Queued ops clip to 8-pixel byte columns; mirror that for the
+        // region checks below.
+        let cols_start = ((320i32 >> 3) << 3) as usize;
+        let cols_width = (((320 & 7) + frame_width + 7) >> 3) << 3;
+        let cols_end = (cols_start as i32 + cols_width).min(640) as usize;
+        let rows = 240usize..(240 + frame_height).min(480) as usize;
+        {
+            let shown = render.buffers.get(BufferId::Shown);
+            let background = render.buffers.get(BufferId::Background);
+            for row in rows.clone() {
+                let start = row * 640;
+                assert_eq!(
+                    &shown[start + cols_start..start + cols_end],
+                    &background[start + cols_start..start + cols_end],
+                    "object layer restored from the underlay (row {row})"
+                );
+            }
+        }
+
+        // The delayed present publishes the restored region one flush later.
+        render.flush(&render::DEFAULT_FLUSH_ORDER, framebuffer);
+        let background = render.buffers.get(BufferId::Background);
+        for row in rows {
+            let start = row * 640;
+            assert_eq!(
+                &framebuffer.pixels[start + cols_start..start + cols_end],
+                &background[start + cols_start..start + cols_end],
+                "restored region published on the next flush (row {row})"
+            );
+        }
+    }
+
+    #[test]
+    fn m3_intro_background_dumps_after_startup() {
+        let (archive, _wall, runtime) = boot();
+        let intro = resource::load_scene(&TestSource(&archive), "INTRO.SCR").unwrap();
+        assert_eq!((intro.width, intro.height), (640, 480));
+        assert!(!runtime.framebuffer().dirty.is_empty());
+        assert_eq!(runtime.framebuffer().pixels, intro.pixels);
+        dump(&runtime, "intro");
+    }
+
+    #[test]
+    fn m3_scene_build_dumps_day_and_night() {
+        let (archive, mut wall, mut runtime) = boot();
+        let source = TestSource(&archive);
+        advance(&mut runtime, &source, &mut wall, 50);
+        assert_eq!(runtime.rebuild_count(), 1);
+        let layout = runtime.last_layout().expect("scene laid out");
+        assert!(
+            matches!(&layout.backdrop, Backdrop::Movie(name) if name.starts_with("OCEAN")),
+            "daytime backdrop: {:?}",
+            layout.backdrop
+        );
+        dump(&runtime, "scene-day");
+
+        // The evening half-hour slot (>= 12) always takes NIGHT.SCR.
+        let night_hm = (0..24u8)
+            .flat_map(|hour| [0, 30].map(move |minute| Hm::new(hour, minute)))
+            .find(|hm| time_seed(*hm, 900) >= 12)
+            .expect("some half-hour lands in an evening slot");
+        let (archive, mut wall, mut runtime) = boot_at(night_hm);
+        let source = TestSource(&archive);
+        advance(&mut runtime, &source, &mut wall, 50);
+        let layout = runtime.last_layout().expect("scene laid out");
+        assert_eq!(layout.backdrop, Backdrop::Movie(String::from("NIGHT.SCR")));
+        dump(&runtime, "scene-night");
+    }
+
+    #[test]
+    fn m3_mid_wipe_transition_dumps() {
+        let (archive, mut wall, mut runtime) = boot();
+        let source = TestSource(&archive);
+        advance(&mut runtime, &source, &mut wall, 50);
+
+        let mut ticks = 0;
+        while !(runtime.scene() != runtime.base_scene() && runtime.wipe_active()) && ticks < 4_000 {
+            advance(&mut runtime, &source, &mut wall, 50);
+            ticks += 1;
+        }
+        assert!(
+            runtime.scene() != runtime.base_scene() && runtime.wipe_active(),
+            "reached a live transition after {ticks} ticks"
+        );
+        dump(&runtime, "mid-wipe");
     }
 }
