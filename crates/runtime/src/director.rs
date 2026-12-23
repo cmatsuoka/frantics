@@ -174,7 +174,6 @@ impl Runtime {
                         // stands in for the not-yet-implemented done test
                         // without drawing shared RNG or touching wipe state.
                         self.master.cooldown = COOLDOWN_MIN;
-                        self.ambient.apply_gag_flags(record.flags, record.state);
                     }
                 }
                 if let Some(entry) = self.scheduler.tick_wipe(&mut self.master) {
@@ -228,6 +227,12 @@ impl Runtime {
             wall.date(),
             self.ran_playlist,
         )?;
+        // The builder folds each accepted record's flags into the scene
+        // modes; replay the same fold order so the layout and the per-tick
+        // passes see the show's configuration from the start.
+        for &(flags, state) in self.scheduler.folded_flags() {
+            self.ambient.apply_gag_flags(flags, state);
+        }
         self.ran_playlist = false;
         self.rebuilds = self.rebuilds.wrapping_add(1);
         loop {
@@ -561,10 +566,16 @@ mod tests {
     }
 
     #[test]
-    fn gag_records_activate_through_the_stubbed_lifecycle() {
+    fn record_flags_fold_into_the_scene_modes_during_the_build() {
         let (archive, mut wall, mut runtime) = boot();
         let source = TestSource(&archive);
         advance(&mut runtime, &source, &mut wall, 50);
+
+        // The builder folds each accepted record's flags and state into the
+        // scene modes before the layout: the playlist's record 3 carries
+        // flag 0x0200 (layout variant 0) and record 77 state 0x10.
+        assert_eq!(runtime.scene_modes().layout_variant, Some(0));
+        assert_eq!(runtime.scene_modes().placement_mask, 2);
 
         let playlist = runtime.playlist().to_vec();
         let target = 3;
@@ -578,8 +589,8 @@ mod tests {
         }
         assert_eq!(runtime.cursor(), target);
         assert!(runtime.record_running());
-        // The record's state word (0x10) folds into the placement mask on
-        // activation, replacing the all-ones default.
+        // Activation leaves the folded modes alone.
+        assert_eq!(runtime.scene_modes().layout_variant, Some(0));
         assert_eq!(runtime.scene_modes().placement_mask, 2);
         assert!((COOLDOWN_MIN..=COOLDOWN_MIN + COOLDOWN_RANGE - 1).contains(&runtime.cooldown()));
     }

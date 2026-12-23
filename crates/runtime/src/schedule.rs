@@ -341,6 +341,7 @@ pub struct Scheduler {
     special: Option<usize>,
     special_flag: bool,
     playlist: Vec<usize>,
+    folded: Vec<(u16, u16)>,
     cursor: usize,
     base_scene: u8,
     scene: u8,
@@ -369,6 +370,7 @@ impl Scheduler {
             special: None,
             special_flag: false,
             playlist: Vec::new(),
+            folded: Vec::new(),
             cursor: 0,
             base_scene: 1,
             scene: 1,
@@ -410,6 +412,13 @@ impl Scheduler {
 
     pub fn playlist(&self) -> &[usize] {
         &self.playlist
+    }
+
+    /// The record flag/state folds accepted during the last build, in
+    /// fold order; the builder applies them to the session mask and the
+    /// scene-mode owner replays the same order before the layout.
+    pub fn folded_flags(&self) -> &[(u16, u16)] {
+        &self.folded
     }
 
     pub fn cursor(&self) -> usize {
@@ -558,6 +567,7 @@ impl Scheduler {
     }
 
     fn fold_mask(&mut self, flags: u16, state: u16) {
+        self.folded.push((flags, state));
         if state == MASK_ALL && flags == MASK_ALL {
             self.mask = MASK_ALL;
             return;
@@ -665,6 +675,7 @@ impl Scheduler {
 
     pub fn build(&mut self, slot: u8, budget: i32, settings: &mut Settings) -> Result<i32, Error> {
         self.playlist.clear();
+        self.folded.clear();
         let story_day = settings.num_days;
         let mut marker = settings.introduction;
         let special = self.d50(SPECIAL_KIND, slot, 0, story_day, &mut marker);
