@@ -391,6 +391,13 @@ impl DrawQueue {
         Ok(())
     }
 
+    pub fn accepts(&self, source: BufferId, dest: BufferId, delay: u16) -> bool {
+        let matched = self.buckets.iter().any(|bucket| {
+            matches!(bucket, Some(entry) if entry.source == source && entry.dest == dest && entry.delay == delay)
+        });
+        matched || self.buckets.iter().any(Option::is_none)
+    }
+
     fn take_ready(&mut self, source: BufferId, dest: BufferId) -> alloc::vec::Vec<DrawOp> {
         let mut taken = alloc::vec::Vec::new();
         for bucket in &mut self.buckets {

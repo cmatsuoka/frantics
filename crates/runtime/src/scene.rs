@@ -15,9 +15,35 @@ pub fn compose_backdrop(
 ) -> Result<Rect, Error> {
     let width = render.buffers.width;
     let height = render.buffers.height;
-    if scr.width as i32 != width || scr.height as i32 > height {
+    if !crate::resource::is_supported_scene(scr)
+        || scr.width as i32 != width
+        || scr.height as i32 > height
+    {
         return Err(Error::Unsupported);
     }
+    let scr_len = (scr.width as usize).checked_mul(scr.height as usize);
+    let plane_len = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)));
+    if scr_len != Some(scr.pixels.len())
+        || plane_len != Some(render.buffers.get(BufferId::Background).len())
+    {
+        return Err(Error::InvalidInput);
+    }
+    let full = Rect::new(0, 0, width, height);
+    let saved = render.clip;
+    render.clip = Clip::full(width, height);
+    let enqueued = render.enqueue(
+        DrawOp {
+            rect: full,
+            source: BufferId::Shown,
+            dest: BufferId::Compose,
+            mode: MODE_PRESENT,
+        },
+        0,
+    );
+    render.clip = saved;
+    enqueued?;
     let background = render.buffers.get_mut(BufferId::Background);
     crate::render::clear(background, 0);
     for y in 0..scr.height as usize {
@@ -26,23 +52,10 @@ pub fn compose_backdrop(
         let row = &scr.pixels[src..src + scr.width as usize];
         background[dst..dst + width as usize].copy_from_slice(row);
     }
-    let full = Rect::new(0, 0, width, height);
     render
         .buffers
         .copy(BufferId::Background, BufferId::Shown, full);
-    let saved = render.clip;
-    render.clip = Clip::full(width, height);
-    render.enqueue(
-        DrawOp {
-            rect: full,
-            source: BufferId::Shown,
-            dest: BufferId::Compose,
-            mode: MODE_PRESENT,
-        },
-        0,
-    )?;
     render.flush(&crate::render::DEFAULT_FLUSH_ORDER, framebuffer);
-    render.clip = saved;
     Ok(full)
 }
 
@@ -76,6 +89,19 @@ pub fn compose_sprite(
         return Err(Error::InvalidInput);
     }
     let clip = render.clip;
+    if clip
+        .clamp(
+            Rect::new(x, y, frame.width as i32, frame.height as i32),
+            width,
+            height,
+        )
+        .is_none()
+    {
+        return Ok(None);
+    }
+    if !render.queue.accepts(BufferId::Shown, BufferId::Compose, 0) {
+        return Err(Error::BudgetExceeded);
+    }
     let Some(rect) = blit_sprite(
         render.buffers.get_mut(BufferId::Shown),
         width,
@@ -321,5 +347,135 @@ mod tests {
             ),
             Ok(Some(Rect::new(0, 0, 2, 1)))
         );
+    }
+
+    #[test]
+    fn unsupported_backdrop_dimensions_are_rejected() {
+        let mut render = Render::new(640, 480);
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        render.clip = Clip::corners(0, 0, 99, 99);
+        let background_before = render.buffers.get(BufferId::Background).to_vec();
+        for (width, height) in [(640u16, 100u16), (640, 400), (320, 400)] {
+            let scr = Scr {
+                width,
+                height,
+                pixels: alloc::vec![3; width as usize * height as usize],
+            };
+            assert_eq!(
+                compose_backdrop(&mut render, &mut framebuffer, &scr),
+                Err(Error::Unsupported)
+            );
+        }
+        assert_eq!(render.clip, Clip::corners(0, 0, 99, 99));
+        assert_eq!(
+            render.buffers.get(BufferId::Background),
+            background_before.as_slice()
+        );
+        assert_eq!(render.queue.pending(), 0);
+        assert!(framebuffer.dirty.is_empty());
+        assert!(framebuffer.pixels.iter().all(|&pixel| pixel == 0));
+    }
+
+    #[test]
+    fn malformed_backdrop_pixels_are_rejected_without_mutating_state() {
+        let mut render = Render::new(640, 480);
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        render.clip = Clip::corners(0, 0, 99, 99);
+        let background_before = render.buffers.get(BufferId::Background).to_vec();
+        let shown_before = render.buffers.get(BufferId::Shown).to_vec();
+        let short = Scr {
+            width: 640,
+            height: 480,
+            pixels: alloc::vec![5; 640 * 480 - 1],
+        };
+        assert_eq!(
+            compose_backdrop(&mut render, &mut framebuffer, &short),
+            Err(Error::InvalidInput)
+        );
+        let long = Scr {
+            width: 640,
+            height: 480,
+            pixels: alloc::vec![5; 640 * 480 + 7],
+        };
+        assert_eq!(
+            compose_backdrop(&mut render, &mut framebuffer, &long),
+            Err(Error::InvalidInput)
+        );
+        assert_eq!(render.clip, Clip::corners(0, 0, 99, 99));
+        assert_eq!(
+            render.buffers.get(BufferId::Background),
+            background_before.as_slice()
+        );
+        assert_eq!(render.buffers.get(BufferId::Shown), shown_before.as_slice());
+        assert_eq!(render.queue.pending(), 0);
+        assert!(framebuffer.dirty.is_empty());
+        assert!(framebuffer.pixels.iter().all(|&pixel| pixel == 0));
+    }
+
+    fn fill_all_buckets(render: &mut Render) {
+        for delay in 1..=crate::render::BUCKET_SLOTS as u16 {
+            render
+                .queue
+                .queue(
+                    DrawOp {
+                        rect: Rect::new(0, 0, 8, 8),
+                        source: BufferId::Background,
+                        dest: BufferId::Shown,
+                        mode: MODE_PRESENT,
+                    },
+                    delay,
+                )
+                .unwrap();
+        }
+        assert_eq!(render.queue.pending(), crate::render::BUCKET_SLOTS);
+    }
+
+    #[test]
+    fn enqueue_failure_restores_the_clip_and_leaves_buffers_untouched() {
+        let scr = scene("NIGHT.SCR");
+        let mut render = Render::new(640, 480);
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        render.clip = Clip::corners(0, 0, 99, 99);
+        fill_all_buckets(&mut render);
+        let background_before = render.buffers.get(BufferId::Background).to_vec();
+        let shown_before = render.buffers.get(BufferId::Shown).to_vec();
+        assert_eq!(
+            compose_backdrop(&mut render, &mut framebuffer, &scr),
+            Err(Error::BudgetExceeded)
+        );
+        assert_eq!(render.clip, Clip::corners(0, 0, 99, 99));
+        assert_eq!(
+            render.buffers.get(BufferId::Background),
+            background_before.as_slice()
+        );
+        assert_eq!(render.buffers.get(BufferId::Shown), shown_before.as_slice());
+        assert_eq!(render.queue.pending(), crate::render::BUCKET_SLOTS);
+        assert!(framebuffer.dirty.is_empty());
+        assert!(framebuffer.pixels.iter().all(|&pixel| pixel == 0));
+    }
+
+    #[test]
+    fn sprite_enqueue_failure_leaves_shown_untouched() {
+        let set = bitmap("MJJOG2.BMP");
+        let frame = &set.frames[0];
+        let mut render = Render::new(640, 480);
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        fill_all_buckets(&mut render);
+        let shown_before = render.buffers.get(BufferId::Shown).to_vec();
+        assert_eq!(
+            compose_sprite(
+                &mut render,
+                &mut framebuffer,
+                frame,
+                50,
+                60,
+                BlitFlags::default()
+            ),
+            Err(Error::BudgetExceeded)
+        );
+        assert_eq!(render.buffers.get(BufferId::Shown), shown_before.as_slice());
+        assert_eq!(render.queue.pending(), crate::render::BUCKET_SLOTS);
+        assert!(framebuffer.dirty.is_empty());
+        assert!(framebuffer.pixels.iter().all(|&pixel| pixel == 0));
     }
 }
