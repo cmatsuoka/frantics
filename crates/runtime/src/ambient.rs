@@ -14,6 +14,7 @@ use crate::rng::Rng;
 use crate::settings::Settings;
 use crate::tables::{Tables, TAG_BACKGROUND_MOVIES, TAG_HOLIDAY_RECTS, TAG_WAVE_FRAME_TRACKS};
 use crate::time::Master;
+
 pub const SHARED_BITMAP_NAME: &str = "BACKGRND.BMP";
 pub const FOAM_BITMAP_NAME: &str = "MRAFT.BMP";
 pub const HOLIDAY_BITMAP_NAME: &str = "HOLIDAY.BMP";
@@ -624,6 +625,22 @@ fn rotate_prop_frames(frames: &mut [u8; 3]) {
     }
 }
 
+fn select_drifter_kind(roll: u8, budgets: &mut [u8; 3]) -> Option<usize> {
+    let chain: &[usize] = match roll {
+        1 => &[2, 1, 0],
+        2 => &[1, 0],
+        3 => &[0],
+        _ => &[],
+    };
+    for &kind in chain {
+        if budgets[kind] != 0 {
+            budgets[kind] -= 1;
+            return Some(kind);
+        }
+    }
+    None
+}
+
 impl Ambient {
     pub fn new(tables: AmbientTables) -> Self {
         Self {
@@ -811,6 +828,40 @@ impl Ambient {
         self.wave_budgets = WAVE_BUDGETS;
         for slot in &mut self.waves {
             *slot = WaveSlot::default();
+        }
+    }
+
+    fn init_drifter_table(&mut self, assets: &AmbientAssets, rng: &mut Rng) {
+        self.drifter_budgets = DRIFTER_BUDGETS;
+        self.wind = if dice(rng, &[0x32]) == 0 { 1 } else { -1 };
+        const KIND_IDS: [u8; 3] = [0x0F, 0x10, 0x11];
+        for index in 0..DRIFTER_SLOTS {
+            let mut slot = DrifterSlot::default();
+            if dice(rng, &[0x1E]) != 0 {
+                let roll = dice(rng, &[5, 10, 0x0F]);
+                let selected = select_drifter_kind(roll, &mut self.drifter_budgets);
+                if let Some(kind) = selected {
+                    let id = KIND_IDS[kind] as usize;
+                    let frame_dims = assets
+                        .shared
+                        .frames
+                        .get(id)
+                        .map(|frame| (frame.width as i32, frame.height as i32));
+                    let (x, y) =
+                        spawn_position(rng, 0, 1, 0x280, 0x8B, frame_dims).unwrap_or((0, 0));
+                    let period = (rng.next_u16() % 5) as u16 + 6;
+                    let phase = rng.next_u16() % period;
+                    slot = DrifterSlot {
+                        active: x != 0 || y != 0,
+                        x,
+                        y,
+                        kind: kind as u8,
+                        period,
+                        countdown: phase,
+                    };
+                }
+            }
+            self.drifters[index] = slot;
         }
     }
 
@@ -1019,9 +1070,11 @@ impl Ambient {
             0
         };
         self.init_wave_table();
+        self.init_drifter_table(assets, rng);
 
         if self.modes.scene_mode != SceneMode::Indoor {
             self.wave_pass_inner(assets, render, rng, master)?;
+            self.drifter_pass_inner(assets, render, rng)?;
             self.prop_pass_inner(assets, render, master, true, BufferId::Shown)?;
             self.foam_pass_inner(assets, render, None, false, true, BufferId::Shown)?;
             self.holiday_pass_inner(assets, render, true)?;
@@ -1107,6 +1160,7 @@ impl Ambient {
         master: &mut Master,
     ) -> Result<(), Error> {
         self.wave_pass_inner(assets, render, rng, master)?;
+        self.drifter_pass_inner(assets, render, rng)?;
         self.prop_pass_inner(assets, render, master, true, BufferId::Shown)?;
         self.foam_pass_inner(assets, render, None, false, true, BufferId::Shown)?;
         Ok(())
@@ -1356,6 +1410,148 @@ impl Ambient {
         }
         if master.water_step == 0 {
             master.reload_water();
+        }
+        Ok(())
+    }
+
+    pub fn drifter_pass(&mut self, render: &mut Render, rng: &mut Rng) -> Result<(), Error> {
+        if self.modes.scene_mode == SceneMode::Indoor {
+            return Ok(());
+        }
+        let Some(assets) = self.assets.take() else {
+            return Ok(());
+        };
+        let result = self.drifter_pass_inner(&assets, render, rng);
+        self.assets = Some(assets);
+        result
+    }
+
+    fn drifter_pass_inner(
+        &mut self,
+        assets: &AmbientAssets,
+        render: &mut Render,
+        rng: &mut Rng,
+    ) -> Result<(), Error> {
+        let count = (self.drifter_count as usize).min(DRIFTER_SLOTS);
+        const KIND_IDS: [u8; 3] = [0x0F, 0x10, 0x11];
+        let scene_width = render.buffers.width;
+        for index in 0..count {
+            if self.drifters[index].active {
+                continue;
+            }
+            let roll = dice(rng, &[0x14, 0x1E, 0x32]);
+            let selected = match roll {
+                1 if self.drifter_budgets[2] != 0 => {
+                    self.drifter_budgets[2] -= 1;
+                    Some(2usize)
+                }
+                2 if self.drifter_budgets[1] != 0 => {
+                    self.drifter_budgets[1] -= 1;
+                    Some(1usize)
+                }
+                3 if self.drifter_budgets[0] != 0 => {
+                    self.drifter_budgets[0] -= 1;
+                    Some(0usize)
+                }
+                _ => None,
+            };
+            let Some(kind) = selected else {
+                self.drifters[index] = DrifterSlot::default();
+                continue;
+            };
+            let id = KIND_IDS[kind] as usize;
+            let frame_dims = assets
+                .shared
+                .frames
+                .get(id)
+                .map(|frame| (frame.width as i32, frame.height as i32));
+            let base_x = if self.wind == 1 { -1000 } else { scene_width };
+            let (x, y) = spawn_position(rng, base_x, 1, 1000, 0x8B, frame_dims).unwrap_or((0, 0));
+            let period = (rng.next_u16() % 5) as u16 + 6;
+            self.drifters[index] = DrifterSlot {
+                active: x != 0 || y != 0,
+                x,
+                y,
+                kind: kind as u8,
+                period,
+                countdown: 0,
+            };
+        }
+
+        for index in 0..count {
+            if !self.drifters[index].active {
+                continue;
+            }
+            if self.drifters[index].countdown == 0 {
+                let kind = self.drifters[index].kind as usize;
+                let frame = assets.shared.frames.get(KIND_IDS[kind.min(2)] as usize);
+                if let Some(frame) = frame {
+                    let rect = Rect::new(
+                        self.drifters[index].x,
+                        self.drifters[index].y,
+                        frame.width as i32,
+                        frame.height as i32,
+                    );
+                    enqueue_present(render, rect)?;
+                    let width = frame.width as i32;
+                    self.drifters[index].countdown = self.drifters[index].period;
+                    self.drifters[index].x =
+                        self.drifters[index].x.saturating_add(self.wind as i32);
+                    let retired = if self.wind < 0 {
+                        self.drifters[index].x.saturating_add(width) < 0
+                    } else {
+                        self.drifters[index].x > scene_width
+                    };
+                    if retired {
+                        self.drifters[index] = DrifterSlot::default();
+                        if let Some(budget) = self.drifter_budgets.get_mut(kind) {
+                            *budget = budget.saturating_add(1);
+                        }
+                    }
+                } else {
+                    self.drifters[index].countdown = self.drifters[index].period;
+                }
+            } else {
+                self.drifters[index].countdown -= 1;
+            }
+        }
+
+        for index in 0..count {
+            if !self.drifters[index].active {
+                continue;
+            }
+            let kind = self.drifters[index].kind as usize;
+            let Some(frame) = assets.shared.frames.get(KIND_IDS[kind.min(2)] as usize) else {
+                continue;
+            };
+            let rect = Rect::new(
+                self.drifters[index].x,
+                self.drifters[index].y,
+                frame.width as i32,
+                frame.height as i32,
+            );
+            let just_moved = self.drifters[index].countdown == self.drifters[index].period;
+            if just_moved || covered(render, rect) {
+                if rect
+                    .intersect(&Rect::new(
+                        0,
+                        0,
+                        render.buffers.width,
+                        render.buffers.height,
+                    ))
+                    .is_none()
+                {
+                    continue;
+                }
+                let flags = BlitFlags {
+                    mirror_x: self.wind < 0,
+                    mirror_y: false,
+                };
+                let _ = blit_raw(render, BufferId::Shown, frame, rect.x, rect.y, flags);
+                enqueue_present(render, rect)?;
+                enqueue_copy(render, rect, BufferId::Shown, BufferId::Background)?;
+                detail_pass(self, assets, render, BufferId::Shown, rect, true);
+            }
         }
         Ok(())
     }
@@ -1840,6 +2036,7 @@ mod tests {
     use alloc::vec::Vec;
     use antics_assets::archive::Archive;
     use antics_assets::scr::Scr;
+
     struct ArchiveSource<'a>(&'a Archive);
 
     impl AssetSource for ArchiveSource<'_> {
@@ -1917,6 +2114,7 @@ mod tests {
             SceneBuildOutcome::Preloaded => panic!("expected full layout"),
         }
     }
+
     #[test]
     fn parses_shipped_ambient_tables() {
         let tables = shipped_tables();
@@ -2560,6 +2758,90 @@ mod tests {
         let mut framebuffer = Framebuffer::new(640, 480, ZERO);
         render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
         assert!(!framebuffer.dirty.is_empty());
+    }
+
+    #[test]
+    fn drifter_kind_selection_falls_back_on_exhausted_budgets() {
+        let mut budgets = [1, 1, 1];
+        assert_eq!(select_drifter_kind(1, &mut budgets), Some(2));
+        assert_eq!(budgets, [1, 1, 0]);
+
+        let mut budgets = [1, 1, 0];
+        assert_eq!(select_drifter_kind(1, &mut budgets), Some(1));
+        assert_eq!(budgets, [1, 0, 0]);
+
+        let mut budgets = [1, 0, 0];
+        assert_eq!(select_drifter_kind(1, &mut budgets), Some(0));
+        assert_eq!(budgets, [0, 0, 0]);
+
+        let mut budgets = [1, 1, 1];
+        assert_eq!(select_drifter_kind(2, &mut budgets), Some(1));
+        assert_eq!(budgets, [1, 0, 1]);
+
+        let mut budgets = [1, 0, 1];
+        assert_eq!(select_drifter_kind(2, &mut budgets), Some(0));
+        assert_eq!(budgets, [0, 0, 1]);
+
+        let mut budgets = [1, 1, 1];
+        assert_eq!(select_drifter_kind(3, &mut budgets), Some(0));
+        assert_eq!(budgets, [0, 1, 1]);
+
+        let mut budgets = [0, 1, 1];
+        assert_eq!(select_drifter_kind(3, &mut budgets), None);
+        assert_eq!(budgets, [0, 1, 1]);
+
+        let mut budgets = [0, 0, 0];
+        for roll in 0..=3 {
+            assert_eq!(select_drifter_kind(roll, &mut budgets), None);
+        }
+        assert_eq!(budgets, [0, 0, 0]);
+    }
+
+    #[test]
+    fn drifter_phase_invariants_and_step() {
+        let archive = archive();
+        let mut settings = shipped_settings();
+        settings.waves = false;
+        settings.clouds = true;
+        let mut ambient = ambient_with_archive(&archive, false);
+        let mut rng = Rng::new();
+        let (layout, mut render, _, _) =
+            build_from_preloaded(&mut ambient, &archive, &settings, 5, 0, &mut rng);
+        assert_eq!(layout.drifter_count, DRIFTER_SLOTS as u8);
+        assert!(ambient.wind == 1 || ambient.wind == -1);
+        let mut active_counts = [0usize; 3];
+        for slot in &ambient.drifters {
+            if slot.active {
+                assert!(slot.kind <= 2);
+                assert!((6..=10).contains(&slot.period));
+                assert!(slot.countdown <= slot.period);
+                assert!(slot.x != 0 || slot.y != 0);
+                active_counts[slot.kind as usize] += 1;
+            }
+        }
+        for kind in 0..3 {
+            assert_eq!(
+                active_counts[kind] + ambient.drifter_budgets[kind] as usize,
+                DRIFTER_BUDGETS[kind] as usize
+            );
+        }
+
+        ambient.drifter_count = 1;
+        ambient.drifters[0] = DrifterSlot {
+            active: true,
+            x: 100,
+            y: 50,
+            kind: 0,
+            period: 6,
+            countdown: 0,
+        };
+        ambient.wind = 1;
+        let mut rng = Rng::new();
+        ambient.drifter_pass(&mut render, &mut rng).unwrap();
+        assert!(ambient.drifters[0].active);
+        assert_eq!(ambient.drifters[0].x, 101);
+        assert_eq!(ambient.drifters[0].countdown, 6);
+        assert!(render.queue.pending() > 0);
     }
 
     #[test]
