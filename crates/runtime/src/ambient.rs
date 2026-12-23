@@ -7,8 +7,8 @@ use crate::error::Error;
 use crate::framebuffer::Framebuffer;
 use crate::host::AssetSource;
 use crate::render::{
-    blit_sprite, BlitFlags, BufferId, Clip, DrawOp, Render, SourceImage, DEFAULT_FLUSH_ORDER,
-    MODE_PRESENT,
+    blit_sprite, fill_rect, BlitFlags, BufferId, Clip, DrawOp, Render, SourceImage,
+    DEFAULT_FLUSH_ORDER, MODE_PRESENT,
 };
 use crate::rng::Rng;
 use crate::settings::Settings;
@@ -377,6 +377,55 @@ const PROPS_VARIANT1: [PropDef; 4] = [
     },
 ];
 
+struct WaveZone {
+    dx: i32,
+    dy: i32,
+    w: i32,
+    h: i32,
+}
+
+const WAVE_ZONES_VARIANT0: [WaveZone; 3] = [
+    WaveZone {
+        dx: 0x10F,
+        dy: 0x132,
+        w: 0x48,
+        h: 0x1D,
+    },
+    WaveZone {
+        dx: 0x16D,
+        dy: 0x13F,
+        w: 0x9C,
+        h: 0x19,
+    },
+    WaveZone {
+        dx: 0x207,
+        dy: 0x12F,
+        w: 0x41,
+        h: 0x20,
+    },
+];
+
+const WAVE_ZONES_VARIANT1: [WaveZone; 3] = [
+    WaveZone {
+        dx: 0xEA,
+        dy: 0x143,
+        w: 0x78,
+        h: 0x30,
+    },
+    WaveZone {
+        dx: 0x170,
+        dy: 0x164,
+        w: 0xAB,
+        h: 0x1C,
+    },
+    WaveZone {
+        dx: 0x22F,
+        dy: 0x143,
+        w: 0x51,
+        h: 0x30,
+    },
+];
+
 #[derive(Clone, Debug)]
 pub struct Ambient {
     tables: AmbientTables,
@@ -396,6 +445,25 @@ pub struct Ambient {
     pub drifters: [DrifterSlot; DRIFTER_SLOTS],
     pub prop_frames: [u8; 3],
     last_layout: Option<SceneLayout>,
+}
+
+fn dice(rng: &mut Rng, weights: &[u16]) -> u8 {
+    let mut roll = rng.next_u16() as u32;
+    for (index, &weight) in weights.iter().enumerate() {
+        if weight == 0 {
+            return 0;
+        }
+        let threshold = 655u32.saturating_mul(weight as u32);
+        if roll < threshold {
+            return (index + 1) as u8;
+        }
+        roll -= threshold;
+    }
+    0
+}
+
+fn wave_activity_counter() -> u16 {
+    0
 }
 
 fn foam_level_for_day(story_day: u8) -> u8 {
@@ -739,6 +807,13 @@ impl Ambient {
         }
     }
 
+    fn init_wave_table(&mut self) {
+        self.wave_budgets = WAVE_BUDGETS;
+        for slot in &mut self.waves {
+            *slot = WaveSlot::default();
+        }
+    }
+
     pub fn scene_build(
         &mut self,
         source: &dyn AssetSource,
@@ -943,8 +1018,10 @@ impl Ambient {
         } else {
             0
         };
+        self.init_wave_table();
 
         if self.modes.scene_mode != SceneMode::Indoor {
+            self.wave_pass_inner(assets, render, rng, master)?;
             self.prop_pass_inner(assets, render, master, true, BufferId::Shown)?;
             self.foam_pass_inner(assets, render, None, false, true, BufferId::Shown)?;
             self.holiday_pass_inner(assets, render, true)?;
@@ -969,6 +1046,7 @@ impl Ambient {
         &mut self,
         render: &mut Render,
         framebuffer: &mut Framebuffer,
+        rng: &mut Rng,
         master: &mut Master,
     ) -> Result<(), Error> {
         if self.modes.scene_mode == SceneMode::Indoor {
@@ -977,7 +1055,7 @@ impl Ambient {
         let Some(assets) = self.assets.take() else {
             return Ok(());
         };
-        let result = self.tick_inner(&assets, render, framebuffer, master);
+        let result = self.tick_inner(&assets, render, framebuffer, rng, master);
         self.assets = Some(assets);
         result
     }
@@ -987,8 +1065,10 @@ impl Ambient {
         assets: &AmbientAssets,
         render: &mut Render,
         framebuffer: &mut Framebuffer,
+        rng: &mut Rng,
         master: &mut Master,
     ) -> Result<(), Error> {
+        self.wave_pass_inner(assets, render, rng, master)?;
         if !self.modes.gag_fx {
             self.prop_pass_inner(assets, render, master, false, BufferId::Shown)?;
             self.foam_pass_inner(assets, render, None, false, false, BufferId::Shown)?;
@@ -1002,6 +1082,7 @@ impl Ambient {
         &mut self,
         render: &mut Render,
         framebuffer: &mut Framebuffer,
+        rng: &mut Rng,
         master: &mut Master,
     ) -> Result<(), Error> {
         if self.modes.scene_mode == SceneMode::Indoor {
@@ -1010,7 +1091,7 @@ impl Ambient {
         let Some(assets) = self.assets.take() else {
             return Ok(());
         };
-        let result = self.forced_pass_inner(&assets, render, master);
+        let result = self.forced_pass_inner(&assets, render, rng, master);
         self.assets = Some(assets);
         if result.is_ok() {
             render.flush(&DEFAULT_FLUSH_ORDER, framebuffer);
@@ -1022,8 +1103,10 @@ impl Ambient {
         &mut self,
         assets: &AmbientAssets,
         render: &mut Render,
+        rng: &mut Rng,
         master: &mut Master,
     ) -> Result<(), Error> {
+        self.wave_pass_inner(assets, render, rng, master)?;
         self.prop_pass_inner(assets, render, master, true, BufferId::Shown)?;
         self.foam_pass_inner(assets, render, None, false, true, BufferId::Shown)?;
         Ok(())
@@ -1046,6 +1129,235 @@ impl Ambient {
             render.flush(&DEFAULT_FLUSH_ORDER, framebuffer);
         }
         result
+    }
+
+    pub fn wave_pass(
+        &mut self,
+        render: &mut Render,
+        rng: &mut Rng,
+        master: &mut Master,
+    ) -> Result<(), Error> {
+        if self.modes.scene_mode == SceneMode::Indoor {
+            return Ok(());
+        }
+        let Some(assets) = self.assets.take() else {
+            return Ok(());
+        };
+        let result = self.wave_pass_inner(&assets, render, rng, master);
+        self.assets = Some(assets);
+        result
+    }
+
+    fn wave_pass_inner(
+        &mut self,
+        assets: &AmbientAssets,
+        render: &mut Render,
+        rng: &mut Rng,
+        master: &mut Master,
+    ) -> Result<(), Error> {
+        let count = (self.wave_count as usize).min(WAVE_SLOTS);
+        let origin = self.scene_origin;
+        let variant = self.modes.layout_variant.unwrap_or(0) & 1;
+        let water_step = master.water_step == 0;
+        for index in 0..count {
+            let empty = {
+                let slot = &self.waves[index];
+                !slot.active && slot.x == 0 && slot.y == 0
+            };
+            if empty {
+                let gate = dice(rng, &[0x23]);
+                if gate != 0 && wave_activity_counter() > WAVE_ACTIVITY_THRESHOLD {
+                    let roll = dice(rng, &[0x23, 5, 5, 5]);
+                    match roll {
+                        1 => {
+                            if self.wave_budgets[0] != 0 {
+                                let period = (rng.next_u16() % 0x1E) as u16 + 10;
+                                let (x, y) = spawn_position(rng, 0, 0xD6, 0x280, 0x23, None)
+                                    .unwrap_or((0, 0));
+                                let first = rect_relation(
+                                    x,
+                                    y,
+                                    1,
+                                    1,
+                                    origin.0 + 0x1BB,
+                                    origin.1 + 0x94,
+                                    0x16,
+                                    0x91,
+                                );
+                                let second = rect_relation(
+                                    x,
+                                    y,
+                                    1,
+                                    1,
+                                    origin.0 + 0x16E,
+                                    origin.1 + 0x7A,
+                                    0x94,
+                                    0x45,
+                                );
+                                if first == 0 && second == 0 {
+                                    self.wave_budgets[0] -= 1;
+                                    self.waves[index] = WaveSlot {
+                                        active: x != 0 || y != 0,
+                                        x,
+                                        y,
+                                        kind: 0,
+                                        period,
+                                        countdown: period,
+                                        track_index: 0,
+                                    };
+                                }
+                            }
+                        }
+                        2 | 3 | 4 => {
+                            let kind = (roll - 1) as usize;
+                            if self.wave_budgets[kind] != 0 {
+                                let period = dice(rng, &[0x1E, 0x32]) as u16;
+                                let (base_x, base_y, jitter_x, jitter_y) = match kind {
+                                    1 => (-10, 0xF9, 0x28A, 0x28),
+                                    2 => (-40, 0x121, 0x2A8, 0x5D),
+                                    _ => (-70, 0x17E, 0x2C6, 0x8E),
+                                };
+                                let (x, y) =
+                                    spawn_position(rng, base_x, base_y, jitter_x, jitter_y, None)
+                                        .unwrap_or((0, 0));
+                                self.wave_budgets[kind] -= 1;
+                                self.waves[index] = WaveSlot {
+                                    active: x != 0 || y != 0,
+                                    x,
+                                    y,
+                                    kind: kind as u8,
+                                    period,
+                                    countdown: period,
+                                    track_index: 0,
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !self.waves[index].active && self.waves[index].x == 0 && self.waves[index].y == 0 {
+                continue;
+            }
+            let kind = self.waves[index].kind;
+            if kind == 0 {
+                let x = self.waves[index].x;
+                let y = self.waves[index].y;
+                // the original publishes a two-pixel span immediately plus a
+                // one-pixel queued present; both land in this rect
+                let dot = Rect::new(x, y, 2, 1);
+                let width = render.buffers.width;
+                let height = render.buffers.height;
+                let clip = render.clip;
+                let _ = fill_rect(
+                    render.buffers.get_mut(BufferId::Shown),
+                    width,
+                    height,
+                    &clip,
+                    dot,
+                    0x0F,
+                );
+                enqueue_present(render, dot)?;
+                if water_step {
+                    if self.waves[index].countdown == 0 {
+                        let one = Rect::new(x, y, 1, 1);
+                        render.enqueue(
+                            DrawOp {
+                                rect: one,
+                                source: BufferId::Shown,
+                                dest: BufferId::Compose,
+                                mode: MODE_PRESENT,
+                            },
+                            1,
+                        )?;
+                        enqueue_copy(render, one, BufferId::Background, BufferId::Shown)?;
+                        self.waves[index] = WaveSlot::default();
+                        self.wave_budgets[0] = self.wave_budgets[0].saturating_add(1);
+                    } else {
+                        self.waves[index].countdown -= 1;
+                    }
+                }
+                continue;
+            }
+            if water_step {
+                self.waves[index].x = self.waves[index].x.saturating_add(self.wind as i32);
+                if self.waves[index].countdown == 0 {
+                    self.waves[index].countdown = self.waves[index].period;
+                    self.waves[index].track_index = self.waves[index].track_index.saturating_add(1);
+                } else {
+                    self.waves[index].countdown -= 1;
+                }
+            }
+            let track_index = self.waves[index].track_index as usize;
+            let track_entry = self
+                .tables
+                .wave_tracks
+                .for_type(kind)
+                .and_then(|track| track.get(track_index))
+                .copied();
+            match track_entry {
+                Some(value) if value >= 0 => {
+                    let Some(frame) = assets.shared.frames.get(value as usize) else {
+                        continue;
+                    };
+                    let rect = Rect::new(
+                        self.waves[index].x,
+                        self.waves[index].y,
+                        frame.width as i32,
+                        frame.height as i32,
+                    );
+                    let zones = if variant == 1 {
+                        &WAVE_ZONES_VARIANT1[..]
+                    } else {
+                        &WAVE_ZONES_VARIANT0[..]
+                    };
+                    let suppressed = zones.iter().any(|zone| {
+                        rect_relation(
+                            rect.x,
+                            rect.y,
+                            rect.w,
+                            rect.h,
+                            origin.0 + zone.dx,
+                            origin.1 + zone.dy,
+                            zone.w,
+                            zone.h,
+                        ) == 2
+                    });
+                    if !suppressed {
+                        let _ = blit_raw(
+                            render,
+                            BufferId::Shown,
+                            frame,
+                            rect.x,
+                            rect.y,
+                            BlitFlags::default(),
+                        );
+                        detail_pass(self, assets, render, BufferId::Shown, rect, true);
+                        enqueue_present(render, rect)?;
+                        render.enqueue(
+                            DrawOp {
+                                rect,
+                                source: BufferId::Shown,
+                                dest: BufferId::Compose,
+                                mode: MODE_PRESENT,
+                            },
+                            1,
+                        )?;
+                        enqueue_copy(render, rect, BufferId::Background, BufferId::Shown)?;
+                    }
+                }
+                _ => {
+                    self.waves[index] = WaveSlot::default();
+                    if let Some(budget) = self.wave_budgets.get_mut(kind as usize) {
+                        *budget = budget.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if master.water_step == 0 {
+            master.reload_water();
+        }
+        Ok(())
     }
 
     pub fn prop_pass(&mut self, render: &mut Render, master: &mut Master) -> Result<(), Error> {
@@ -2137,6 +2449,117 @@ mod tests {
         let mut render = Render::new(640, 480);
         ambient.holiday_pass(&mut render, true).unwrap();
         assert_eq!(render.queue.pending(), 0);
+    }
+
+    #[test]
+    fn g9_faithful_gate_never_spawns_waves() {
+        let archive = archive();
+        let mut settings = shipped_settings();
+        settings.waves = true;
+        settings.clouds = false;
+        let mut ambient = ambient_with_archive(&archive, false);
+        let mut rng = Rng::new();
+        let mut render = Render::new(640, 480);
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        let mut master = Master::default();
+        let source = ArchiveSource(&archive);
+        let outcome = ambient
+            .scene_build(
+                &source,
+                &settings,
+                5,
+                0,
+                &mut rng,
+                &mut render,
+                &mut framebuffer,
+                &mut master,
+            )
+            .unwrap();
+        assert!(matches!(outcome, SceneBuildOutcome::Built(_)));
+        assert_eq!(ambient.wave_count, WAVE_SLOTS as u8);
+        assert_eq!(ambient.wave_budgets, WAVE_BUDGETS);
+        assert!(ambient.waves.iter().all(|slot| !slot.active));
+
+        for _ in 0..64 {
+            master.fire();
+            ambient
+                .tick(&mut render, &mut framebuffer, &mut rng, &mut master)
+                .unwrap();
+            assert!(ambient.waves.iter().all(|slot| !slot.active));
+            assert_eq!(ambient.wave_budgets, WAVE_BUDGETS);
+            assert_eq!(ambient.wave_count, WAVE_SLOTS as u8);
+        }
+
+        let mut settings = shipped_settings();
+        settings.waves = true;
+        let mut ambient = ambient_with_archive(&archive, false);
+        ambient.modes.gag_fx = true;
+        let mut rng = Rng::new();
+        let mut render = Render::new(640, 480);
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        let mut master = Master::default();
+        let outcome = ambient
+            .scene_build(
+                &source,
+                &settings,
+                5,
+                0,
+                &mut rng,
+                &mut render,
+                &mut framebuffer,
+                &mut master,
+            )
+            .unwrap();
+        assert!(matches!(outcome, SceneBuildOutcome::Built(_)));
+        assert_eq!(ambient.wave_count, 0);
+    }
+
+    #[test]
+    fn type_zero_wave_draws_each_pass_and_restores_on_expiry() {
+        let archive = archive();
+        let mut ambient = ambient_with_archive(&archive, false);
+        ambient.modes.layout_variant = Some(0);
+        ambient.scene_origin = (0, 0);
+        ambient.wave_count = 1;
+        ambient.wave_budgets = WAVE_BUDGETS;
+        ambient.wave_budgets[0] -= 1;
+        ambient.waves[0] = WaveSlot {
+            active: true,
+            x: 100,
+            y: 200,
+            kind: 0,
+            period: 30,
+            countdown: 5,
+            track_index: 0,
+        };
+        let mut rng = Rng::new();
+        let mut render = Render::new(640, 480);
+        let mut master = Master::default();
+        master.water_step = 1;
+        ambient
+            .wave_pass(&mut render, &mut rng, &mut master)
+            .unwrap();
+        {
+            let shown = render.buffers.get(BufferId::Shown);
+            assert_eq!(shown[200 * 640 + 100], 0x0F);
+            assert_eq!(shown[200 * 640 + 101], 0x0F);
+        }
+        assert_eq!(render.queue.pending(), 1);
+        assert_eq!(ambient.waves[0].countdown, 5);
+
+        master.water_step = 0;
+        ambient.waves[0].countdown = 0;
+        let queued = render.queue.pending();
+        ambient
+            .wave_pass(&mut render, &mut rng, &mut master)
+            .unwrap();
+        assert!(!ambient.waves[0].active);
+        assert_eq!(ambient.wave_budgets, WAVE_BUDGETS);
+        assert_eq!(render.queue.pending(), queued + 3);
+
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
+        assert!(!framebuffer.dirty.is_empty());
     }
 
     #[test]
