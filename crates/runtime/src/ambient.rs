@@ -1,10 +1,13 @@
 use alloc::string::String;
 
-use antics_assets::bmp::BitmapSet;
+use antics_assets::bmp::{BitmapSet, Frame};
 
+use crate::dirty::Rect;
 use crate::error::Error;
 use crate::host::AssetSource;
+use crate::render::{blit_sprite, BlitFlags, BufferId, DrawOp, Render, SourceImage, MODE_PRESENT};
 use crate::tables::{Tables, TAG_BACKGROUND_MOVIES, TAG_HOLIDAY_RECTS, TAG_WAVE_FRAME_TRACKS};
+use crate::time::Master;
 pub const SHARED_BITMAP_NAME: &str = "BACKGRND.BMP";
 pub const FOAM_BITMAP_NAME: &str = "MRAFT.BMP";
 pub const HOLIDAY_BITMAP_NAME: &str = "HOLIDAY.BMP";
@@ -288,6 +291,87 @@ pub enum SceneBuildOutcome {
     Built(SceneLayout),
 }
 
+#[allow(dead_code)]
+#[derive(Copy, Clone, Debug)]
+struct PropDef {
+    id: u8,
+    dx: i32,
+    dy: i32,
+    w: i32,
+    h: i32,
+    frame_base: usize,
+    counter: usize,
+}
+
+const PROPS_VARIANT0: [PropDef; 3] = [
+    PropDef {
+        id: 3,
+        dx: 0x10F,
+        dy: 0x132,
+        w: 0x48,
+        h: 0x1D,
+        frame_base: 3,
+        counter: 0,
+    },
+    PropDef {
+        id: 6,
+        dx: 0x16D,
+        dy: 0x13F,
+        w: 0x9C,
+        h: 0x19,
+        frame_base: 6,
+        counter: 1,
+    },
+    PropDef {
+        id: 9,
+        dx: 0x207,
+        dy: 0x12F,
+        w: 0x41,
+        h: 0x20,
+        frame_base: 9,
+        counter: 2,
+    },
+];
+
+const PROPS_VARIANT1: [PropDef; 4] = [
+    PropDef {
+        id: 0x1E,
+        dx: 0xEA,
+        dy: 0x143,
+        w: 0x78,
+        h: 0x30,
+        frame_base: 30,
+        counter: 0,
+    },
+    PropDef {
+        id: 0x21,
+        dx: 0x170,
+        dy: 0x164,
+        w: 0xAB,
+        h: 0x1C,
+        frame_base: 33,
+        counter: 1,
+    },
+    PropDef {
+        id: 0x24,
+        dx: 0x22F,
+        dy: 0x143,
+        w: 0x51,
+        h: 0x30,
+        frame_base: 36,
+        counter: 2,
+    },
+    PropDef {
+        id: 0x27,
+        dx: 0x82,
+        dy: 0x154,
+        w: 0x61,
+        h: 0x1D,
+        frame_base: 39,
+        counter: 0,
+    },
+];
+
 #[derive(Clone, Debug)]
 pub struct Ambient {
     tables: AmbientTables,
@@ -307,6 +391,101 @@ pub struct Ambient {
     pub drifters: [DrifterSlot; DRIFTER_SLOTS],
     pub prop_frames: [u8; 3],
     last_layout: Option<SceneLayout>,
+}
+
+fn frame_valid(frame: &Frame) -> bool {
+    let Some(len) = (frame.width as usize).checked_mul(frame.height as usize) else {
+        return false;
+    };
+    frame.width != 0 && frame.height != 0 && len == frame.pixels.len()
+}
+
+fn blit_raw(
+    render: &mut Render,
+    dest: BufferId,
+    frame: &Frame,
+    x: i32,
+    y: i32,
+    flags: BlitFlags,
+) -> Option<Rect> {
+    if !frame_valid(frame) {
+        return None;
+    }
+    let width = render.buffers.width;
+    let height = render.buffers.height;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let plane_len = (width as usize).checked_mul(height as usize)?;
+    if render.buffers.get(dest).len() != plane_len {
+        return None;
+    }
+    let clip = render.clip;
+    let source = SourceImage {
+        width: frame.width as i32,
+        height: frame.height as i32,
+        pixels: &frame.pixels,
+    };
+    blit_sprite(
+        render.buffers.get_mut(dest),
+        width,
+        height,
+        &clip,
+        source,
+        x,
+        y,
+        flags,
+    )
+}
+
+fn enqueue_present(render: &mut Render, rect: Rect) -> Result<(), Error> {
+    render.enqueue(
+        DrawOp {
+            rect,
+            source: BufferId::Shown,
+            dest: BufferId::Compose,
+            mode: MODE_PRESENT,
+        },
+        0,
+    )
+}
+
+fn enqueue_copy(
+    render: &mut Render,
+    rect: Rect,
+    source: BufferId,
+    dest: BufferId,
+) -> Result<(), Error> {
+    render.enqueue(
+        DrawOp {
+            rect,
+            source,
+            dest,
+            mode: MODE_PRESENT,
+        },
+        0,
+    )
+}
+
+fn covered(render: &Render, rect: Rect) -> bool {
+    render
+        .queue
+        .overlap(rect, BufferId::Shown, BufferId::Compose)
+}
+
+fn rotate_prop_frames(frames: &mut [u8; 3]) {
+    if frames[0] == frames[2] {
+        frames[0] += 1;
+    } else if frames[1] == frames[0] {
+        frames[2] += 1;
+    } else {
+        frames[1] += 1;
+    }
+    for frame in frames.iter_mut() {
+        if *frame > 2 {
+            *frame = 0;
+        }
+    }
 }
 
 impl Ambient {
@@ -427,12 +606,74 @@ impl Ambient {
             }
         }
     }
+
+    pub fn prop_pass(&mut self, render: &mut Render, master: &mut Master) -> Result<(), Error> {
+        if self.modes.scene_mode == SceneMode::Indoor {
+            return Ok(());
+        }
+        let Some(assets) = self.assets.take() else {
+            return Ok(());
+        };
+        let result = self.prop_pass_inner(&assets, render, master, false, BufferId::Shown);
+        self.assets = Some(assets);
+        result
+    }
+
+    fn prop_pass_inner(
+        &mut self,
+        assets: &AmbientAssets,
+        render: &mut Render,
+        master: &mut Master,
+        force_draw: bool,
+        dest: BufferId,
+    ) -> Result<(), Error> {
+        let mut redraw_all = false;
+        if master.prop_phase == 0 {
+            master.reload_prop_phase();
+            rotate_prop_frames(&mut self.prop_frames);
+            redraw_all = true;
+        }
+        let variant = self.modes.layout_variant.unwrap_or(0) & 1;
+        let defs = if variant == 1 {
+            &PROPS_VARIANT1[..]
+        } else {
+            &PROPS_VARIANT0[..]
+        };
+        let origin = self.scene_origin;
+        for prop in defs {
+            let x = origin.0 + prop.dx;
+            let y = origin.1 + prop.dy;
+            let rect = Rect::new(x, y, prop.w, prop.h);
+            if !(force_draw || redraw_all || covered(render, rect)) {
+                continue;
+            }
+            let counter = self.prop_frames[prop.counter.min(2)] as usize;
+            let Some(frame) = assets.shared.frames.get(prop.frame_base + counter) else {
+                continue;
+            };
+            let _ = blit_raw(render, dest, frame, x, y, BlitFlags::default());
+            enqueue_present(render, rect)?;
+            if self.modes.gag_fx {
+                enqueue_copy(render, rect, BufferId::Shown, BufferId::Background)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::corpus;
     use alloc::vec;
+    use antics_assets::archive::Archive;
+    struct ArchiveSource<'a>(&'a Archive);
+
+    impl AssetSource for ArchiveSource<'_> {
+        fn load(&self, name: &str) -> Option<&[u8]> {
+            self.0.get(name).map(|record| record.payload.as_slice())
+        }
+    }
 
     struct EmptySource;
 
@@ -442,9 +683,23 @@ mod tests {
         }
     }
 
+    fn archive() -> Archive {
+        let map = corpus::read("RESOURCE.MAP");
+        let data = corpus::read("RESOURCE.001");
+        Archive::parse(&map, &data).unwrap()
+    }
+
     fn shipped_tables() -> AmbientTables {
         AmbientTables::from_tables(&Tables::shipped_default()).unwrap()
     }
+
+    fn ambient_with_archive(archive: &Archive, holiday: bool) -> Ambient {
+        let mut ambient = Ambient::new(shipped_tables());
+        let source = ArchiveSource(archive);
+        ambient.set_assets(AmbientAssets::load(&source, holiday).unwrap());
+        ambient
+    }
+
     #[test]
     fn parses_shipped_ambient_tables() {
         let tables = shipped_tables();
@@ -624,5 +879,39 @@ mod tests {
         assert_eq!(ambient.modes, SceneModes::default());
         ambient.apply_gag_flags(0xFFFF, 0xFFFF);
         assert_eq!(ambient.modes, SceneModes::default());
+    }
+
+    #[test]
+    fn prop_phase_advances_one_counter_and_reloads_four() {
+        let archive = archive();
+        let mut ambient = ambient_with_archive(&archive, false);
+        ambient.modes.layout_variant = Some(0);
+        ambient.scene_origin = (0, 0);
+        ambient.prop_frames = [2, 2, 2];
+        let mut render = Render::new(640, 480);
+        let mut master = Master::default();
+        let expected = [
+            [0, 2, 2],
+            [0, 0, 2],
+            [0, 0, 0],
+            [1, 0, 0],
+            [1, 1, 0],
+            [1, 1, 1],
+            [2, 1, 1],
+            [2, 2, 1],
+            [2, 2, 2],
+        ];
+        for state in expected {
+            master.prop_phase = 0;
+            ambient.prop_pass(&mut render, &mut master).unwrap();
+            assert_eq!(master.prop_phase, 4);
+            assert_eq!(ambient.prop_frames, state);
+        }
+
+        master.prop_phase = 3;
+        ambient.prop_frames = [1, 2, 0];
+        ambient.prop_pass(&mut render, &mut master).unwrap();
+        assert_eq!(master.prop_phase, 3);
+        assert_eq!(ambient.prop_frames, [1, 2, 0]);
     }
 }
