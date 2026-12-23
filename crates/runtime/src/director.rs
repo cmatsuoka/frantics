@@ -157,13 +157,15 @@ impl Runtime {
                 self.sounds.play(STING_SOUND_ID);
                 self.scheduler.consume_special(index);
             }
+            let bare = record.type_id == BARE_SCENE_CHANGE;
             if record.is_armed() {
                 // The armed bit means "not running": while it is set the
                 // record waits at its gate and only the transition animator
                 // advances the scene/band toward the request.
-                if self.scheduler.request(record.gate_scene, record.gate_band) {
+                let satisfied = self.scheduler.request(record.gate_scene, record.gate_band);
+                if satisfied {
                     self.scheduler.set_running(index, true);
-                    if record.type_id == BARE_SCENE_CHANGE {
+                    if bare {
                         let wait = self
                             .scheduler
                             .rng_mut()
@@ -178,13 +180,13 @@ impl Runtime {
                         self.master.cooldown = COOLDOWN_MIN;
                     }
                 }
-                if let Some(entry) = self.scheduler.tick_wipe(&mut self.master) {
-                    self.draw_wipe(entry)?;
+                if !satisfied || bare {
+                    self.scheduler.tick_wipe(&mut self.master);
                 }
                 break;
             }
-            if let Some(entry) = self.scheduler.tick_wipe(&mut self.master) {
-                self.draw_wipe(entry)?;
+            if bare {
+                self.scheduler.tick_wipe(&mut self.master);
             }
             if self.master.cooldown != 0 {
                 break;
@@ -211,6 +213,9 @@ impl Runtime {
             }
             self.ran_playlist = true;
             self.rebuild_show(source, wall)?;
+        }
+        if let Some(entry) = self.scheduler.active_sprite() {
+            self.draw_wipe(entry)?;
         }
         // The holiday overlay paints over the transition sprite in the
         // original frame order, so it must be drawn after the wipe draw.
@@ -492,7 +497,9 @@ mod tests {
             runtime.playlist(),
             &[30, 3, 17, 77, 54, 54, 54, 54, 54, 74, 28, 51, 5, 6, 34, 65, 24]
         );
-        assert_eq!((runtime.scene(), runtime.band()), (4, 1));
+        // The first record is a gag; the transition animator does not run
+        // while a gag body executes, so the seeded band stays put.
+        assert_eq!((runtime.scene(), runtime.band()), (4, 2));
         assert_eq!(runtime.cursor(), 0);
         assert!(runtime.record_running());
         assert!((COOLDOWN_MIN..=COOLDOWN_MIN + COOLDOWN_RANGE - 1).contains(&runtime.cooldown()));

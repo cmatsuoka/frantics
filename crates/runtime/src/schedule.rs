@@ -865,17 +865,16 @@ impl Scheduler {
 
     /// Runs the gated advancement half of the transition animator: wipe
     /// pick, pending-band adoption, band stepping and the picked-table
-    /// cursor walk. Returns whether any advancement happened, which is
-    /// what reloads the wipe tick gate.
+    /// cursor walk. Returns whether the animator returned early without
+    /// touching the selected sprite or reloading the gate.
     fn advance_wipe(&mut self) -> bool {
-        let mut advanced = false;
         if self.cached_list.is_none() && self.scene != self.base_scene {
             self.cached_list = self.tables.transition_list(self.scene, self.base_scene);
         }
         if let Some(list_index) = self.cached_list {
             if self.wipe_cursor.is_none() {
                 let Some(picked) = self.pick_wipe(list_index, self.scene) else {
-                    return advanced;
+                    return true;
                 };
                 let params = self.tables.wipe_param(picked);
                 self.wipe_target_band = params.target_band;
@@ -891,14 +890,12 @@ impl Scheduler {
                 } else {
                     self.picked_wipe = None;
                     self.wipe_cursor = None;
-                    self.sprite = None;
                     self.band = self.wipe_post_band;
                     self.scene = self.wipe_next_scene;
                     if self.wipe_next_scene == self.base_scene {
                         self.cached_list = None;
                     }
                 }
-                advanced = true;
             }
         }
         if let Some(request) = self.pending_band {
@@ -911,7 +908,6 @@ impl Scheduler {
                 } else {
                     self.wipe_target_band = request as u8;
                 }
-                advanced = true;
             }
         }
         if self.band != self.wipe_target_band {
@@ -936,45 +932,44 @@ impl Scheduler {
                 };
                 self.sprite = self.row_entry(wipe_id as u16, self.band);
             }
-            advanced = true;
         }
         if let Some(cursor) = self.wipe_cursor {
             if self.band == self.wipe_target_band {
                 let Some(picked) = self.picked_wipe else {
-                    return advanced;
+                    return false;
                 };
                 let Some(rows) = self.tables.wipe_rows(picked) else {
-                    return advanced;
+                    return false;
                 };
-                match rows.get(cursor) {
-                    Some(entry) => {
-                        self.sprite = Some(*entry);
-                        self.wipe_cursor = Some(cursor + 1);
-                    }
-                    None => {
+                if let Some(&entry) = rows.get(cursor) {
+                    self.sprite = Some(entry);
+                    if cursor + 1 >= rows.len() {
                         self.band = self.wipe_post_band;
                         self.scene = self.wipe_next_scene;
                         self.wipe_cursor = None;
                         self.picked_wipe = None;
-                        self.sprite = None;
                         if self.wipe_next_scene == self.base_scene {
                             self.cached_list = None;
                         }
+                    } else {
+                        self.wipe_cursor = Some(cursor + 1);
                     }
                 }
-                advanced = true;
             }
         }
-        advanced
+        false
     }
 
-    /// Steps the wipe animator once. The gate paces advancement only;
-    /// while a sprite entry is selected it is returned on every call so
-    /// the caller redraws it on every director step, and only actual
-    /// advancement reloads the gate.
+    /// Steps the wipe animator once. The gate paces advancement and
+    /// redraws, matching the original animator: the selected sprite entry
+    /// persists across calls and completion, so it is returned on every
+    /// call until another entry replaces it.
     pub fn tick_wipe(&mut self, master: &mut Master) -> Option<WipeEntry> {
-        if master.wipe_gate == 0 && self.advance_wipe() {
-            master.request_wipe();
+        if master.wipe_gate == 0 {
+            let aborted = self.advance_wipe();
+            if !aborted && self.sprite.is_some() {
+                master.request_wipe();
+            }
         }
         self.sprite
     }
@@ -1240,17 +1235,15 @@ mod tests {
                 assert_eq!(scheduler.scene(), 1);
             }
         }
-        // Reading past the last entry reaches the zero sentinel: that call
-        // adopts the next scene and clears the selected sprite, so the
-        // animator stops redrawing and the caller gets no sprite.
-        for _ in 0..WIPE_GATE_RELOAD {
-            master.fire();
-        }
-        assert_eq!(scheduler.tick_wipe(&mut master), None);
+        // Drawing the last entry checks the zero sentinel on the same call:
+        // it adopts the next scene and band but keeps the selected sprite,
+        // so the sprite persists instead of blinking off.
         assert_eq!(scheduler.scene(), 5);
         assert_eq!(scheduler.band(), 5);
         assert_eq!(scheduler.base_scene(), 2);
-        assert_eq!(scheduler.tick_wipe(&mut master), None);
+        let last = scheduler.tables().wipe_rows(1).unwrap()[15];
+        assert_eq!(scheduler.tick_wipe(&mut master), Some(last));
+        assert_eq!(master.wipe_gate, WIPE_GATE_RELOAD);
     }
 
     #[test]
