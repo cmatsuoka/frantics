@@ -5,7 +5,10 @@ use antics_assets::bmp::{BitmapSet, Frame};
 use crate::dirty::Rect;
 use crate::error::Error;
 use crate::host::AssetSource;
-use crate::render::{blit_sprite, BlitFlags, BufferId, DrawOp, Render, SourceImage, MODE_PRESENT};
+use crate::render::{
+    blit_sprite, BlitFlags, BufferId, Clip, DrawOp, Render, SourceImage, MODE_PRESENT,
+};
+use crate::settings::Settings;
 use crate::tables::{Tables, TAG_BACKGROUND_MOVIES, TAG_HOLIDAY_RECTS, TAG_WAVE_FRAME_TRACKS};
 use crate::time::Master;
 pub const SHARED_BITMAP_NAME: &str = "BACKGRND.BMP";
@@ -291,7 +294,6 @@ pub enum SceneBuildOutcome {
     Built(SceneLayout),
 }
 
-#[allow(dead_code)]
 #[derive(Copy, Clone, Debug)]
 struct PropDef {
     id: u8,
@@ -391,6 +393,39 @@ pub struct Ambient {
     pub drifters: [DrifterSlot; DRIFTER_SLOTS],
     pub prop_frames: [u8; 3],
     last_layout: Option<SceneLayout>,
+}
+
+fn foam_level_for_day(story_day: u8) -> u8 {
+    let raw = story_day.saturating_sub(1);
+    if raw < 1 {
+        1
+    } else if raw > 5 {
+        5
+    } else {
+        raw
+    }
+}
+
+fn rect_relation(x: i32, y: i32, w: i32, h: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> u8 {
+    let x = x as i64;
+    let y = y as i64;
+    let w = w as i64;
+    let h = h as i64;
+    let rx = rx as i64;
+    let ry = ry as i64;
+    let rw = rw as i64;
+    let rh = rh as i64;
+    let contained = if x < rx || rx + rw <= x + w || y < ry || ry + rh <= y + h {
+        0
+    } else {
+        1
+    };
+    let overlap = if x + w < rx || rx + rw <= x || y + h < ry || ry + rh <= y {
+        0
+    } else {
+        1
+    };
+    contained + overlap
 }
 
 fn frame_valid(frame: &Frame) -> bool {
@@ -659,12 +694,431 @@ impl Ambient {
         }
         Ok(())
     }
+
+    pub fn foam_pass(
+        &mut self,
+        render: &mut Render,
+        settings: &Settings,
+        forced: bool,
+    ) -> Result<(), Error> {
+        if self.modes.scene_mode == SceneMode::Indoor {
+            return Ok(());
+        }
+        let Some(assets) = self.assets.take() else {
+            return Ok(());
+        };
+        let result = self.foam_pass_inner(
+            &assets,
+            render,
+            if forced { Some(settings) } else { None },
+            forced,
+            forced,
+            BufferId::Shown,
+        );
+        self.assets = Some(assets);
+        result
+    }
+
+    fn foam_pass_inner(
+        &mut self,
+        assets: &AmbientAssets,
+        render: &mut Render,
+        settings: Option<&Settings>,
+        forced_build: bool,
+        force_draw: bool,
+        dest: BufferId,
+    ) -> Result<(), Error> {
+        if let Some(settings) = settings {
+            self.foam_level = foam_level_for_day(settings.num_days);
+        }
+        if self.modes.foam_suppressed {
+            return Ok(());
+        }
+        if self.foam_level == 0 {
+            return Ok(());
+        }
+        let Some(frame) = assets.foam.frames.get((self.foam_level - 1) as usize) else {
+            return Ok(());
+        };
+        let variant = self.modes.layout_variant.unwrap_or(0) & 1;
+        let (dx, dy) = if variant == 0 {
+            (0x201, 0x10A)
+        } else {
+            (0x212, 0x119)
+        };
+        let x = self.scene_origin.0 + dx;
+        let y = self.scene_origin.1 + dy;
+        let rect = Rect::new(x, y, frame.width as i32, frame.height as i32);
+        if !(forced_build || force_draw || covered(render, rect)) {
+            return Ok(());
+        }
+        let _ = blit_raw(render, dest, frame, x, y, BlitFlags::default());
+        enqueue_present(render, rect)?;
+        if !forced_build {
+            detail_pass(self, assets, render, dest, rect, true);
+        }
+        Ok(())
+    }
+
+    pub fn holiday_pass(&mut self, render: &mut Render, forced: bool) -> Result<(), Error> {
+        if self.modes.scene_mode == SceneMode::Indoor {
+            return Ok(());
+        }
+        let Some(assets) = self.assets.take() else {
+            return Ok(());
+        };
+        let result = self.holiday_pass_inner(&assets, render, forced);
+        self.assets = Some(assets);
+        result
+    }
+
+    fn holiday_pass_inner(
+        &mut self,
+        assets: &AmbientAssets,
+        render: &mut Render,
+        forced: bool,
+    ) -> Result<(), Error> {
+        if self.holiday_id == 0 || self.holiday_id > 4 {
+            return Ok(());
+        }
+        if self.modes.scene_mode == SceneMode::Indoor || !self.modes.holiday_enabled {
+            return Ok(());
+        }
+        let Some(anchor) = self.tables.holiday.for_id(self.holiday_id) else {
+            return Ok(());
+        };
+        let Some(holiday) = assets.holiday.as_ref() else {
+            return Ok(());
+        };
+        let Some(frame) = holiday.frames.get(anchor.sprite as usize) else {
+            return Ok(());
+        };
+        let x = self.scene_origin.0 + anchor.dx;
+        let y = self.scene_origin.1 + anchor.dy;
+        let rect = Rect::new(x, y, anchor.w, anchor.h);
+        if !(forced || covered(render, rect)) {
+            return Ok(());
+        }
+        let _ = blit_raw(render, BufferId::Shown, frame, x, y, BlitFlags::default());
+        enqueue_present(render, rect)?;
+        Ok(())
+    }
+}
+
+fn draw_shared_raw(
+    render: &mut Render,
+    dest: BufferId,
+    assets: &AmbientAssets,
+    index: usize,
+    x: i32,
+    y: i32,
+) {
+    if let Some(frame) = assets.shared.frames.get(index) {
+        let _ = blit_raw(render, dest, frame, x, y, BlitFlags::default());
+    }
+}
+
+fn find_prop(variant: u8, id: u8) -> Option<PropDef> {
+    let defs = if variant == 1 {
+        &PROPS_VARIANT1[..]
+    } else {
+        &PROPS_VARIANT0[..]
+    };
+    defs.iter().find(|prop| prop.id == id).copied()
+}
+
+fn refresh_prop_raw(
+    ambient: &Ambient,
+    assets: &AmbientAssets,
+    render: &mut Render,
+    dest: BufferId,
+    variant: u8,
+    id: u8,
+) {
+    let Some(prop) = find_prop(variant, id) else {
+        return;
+    };
+    let counter = ambient.prop_frames[prop.counter.min(2)] as usize;
+    let Some(frame) = assets.shared.frames.get(prop.frame_base + counter) else {
+        return;
+    };
+    let x = ambient.scene_origin.0 + prop.dx;
+    let y = ambient.scene_origin.1 + prop.dy;
+    let _ = blit_raw(render, dest, frame, x, y, BlitFlags::default());
+}
+
+fn detail_pass(
+    ambient: &Ambient,
+    assets: &AmbientAssets,
+    render: &mut Render,
+    dest: BufferId,
+    rect: Rect,
+    effect_mode: bool,
+) {
+    if rect.w <= 0 || rect.h <= 0 {
+        return;
+    }
+    let saved_clip = render.clip;
+    render.clip = Clip::corners(
+        rect.x,
+        rect.y,
+        rect.x.saturating_add(rect.w).saturating_sub(1),
+        rect.y.saturating_add(rect.h).saturating_sub(1),
+    );
+    let origin = ambient.scene_origin;
+    let variant = ambient.modes.layout_variant.unwrap_or(0) & 1;
+    if !effect_mode {
+        if rect.y.saturating_add(rect.h) < origin.1 + 0x125
+            && rect_relation(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                origin.0 + 0x1BB,
+                origin.1 + 0x94,
+                0x16,
+                0x91,
+            ) != 0
+        {
+            draw_shared_raw(
+                render,
+                dest,
+                assets,
+                0x0D,
+                origin.0 + 0x1BB,
+                origin.1 + 0x94,
+            );
+        }
+    } else {
+        if rect_relation(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            origin.0,
+            origin.1 + 0xD6,
+            0x280,
+            0x10A,
+        ) != 0
+        {
+            if variant == 1 {
+                if rect_relation(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    origin.0 + 0x97,
+                    origin.1 + 0x148,
+                    0x39,
+                    0x1E,
+                ) != 0
+                {
+                    draw_shared_raw(render, dest, assets, 2, origin.0 + 0x97, origin.1 + 0x148);
+                }
+                if rect_relation(
+                    rect.x,
+                    rect.y.saturating_add(rect.h),
+                    rect.w,
+                    1,
+                    origin.0 + 0x82,
+                    origin.1 + 0x154,
+                    0x61,
+                    0x1D,
+                ) != 0
+                {
+                    refresh_prop_raw(ambient, assets, render, dest, variant, 0x27);
+                }
+                if rect_relation(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    origin.0 + 0x121,
+                    origin.1 + 0x117,
+                    0x117,
+                    0x33,
+                ) != 0
+                {
+                    draw_shared_raw(render, dest, assets, 0, origin.0 + 0x121, origin.1 + 0x117);
+                }
+                if rect_relation(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    origin.0 + 0xFA,
+                    origin.1 + 0x12F,
+                    0x17C,
+                    0x45,
+                ) != 0
+                {
+                    draw_shared_raw(render, dest, assets, 1, origin.0 + 0xFA, origin.1 + 0x12F);
+                }
+                if rect_relation(
+                    rect.x,
+                    rect.y.saturating_add(rect.h),
+                    rect.w,
+                    1,
+                    origin.0 + 0xEA,
+                    origin.1 + 0x143,
+                    0x78,
+                    0x30,
+                ) != 0
+                {
+                    refresh_prop_raw(ambient, assets, render, dest, variant, 0x1E);
+                }
+                if rect_relation(
+                    rect.x,
+                    rect.y.saturating_add(rect.h),
+                    rect.w,
+                    1,
+                    origin.0 + 0x170,
+                    origin.1 + 0x164,
+                    0xAB,
+                    0x1C,
+                ) != 0
+                {
+                    refresh_prop_raw(ambient, assets, render, dest, variant, 0x21);
+                }
+                if rect_relation(
+                    rect.x,
+                    rect.y.saturating_add(rect.h),
+                    rect.w,
+                    1,
+                    origin.0 + 0x22F,
+                    origin.1 + 0x143,
+                    0x51,
+                    0x30,
+                ) != 0
+                {
+                    refresh_prop_raw(ambient, assets, render, dest, variant, 0x24);
+                }
+            } else {
+                if rect_relation(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    origin.0 + 0x121,
+                    origin.1 + 0x117,
+                    0x117,
+                    0x33,
+                ) != 0
+                {
+                    draw_shared_raw(render, dest, assets, 0, origin.0 + 0x121, origin.1 + 0x117);
+                }
+                if rect_relation(
+                    rect.x,
+                    rect.y.saturating_add(rect.h),
+                    rect.w,
+                    1,
+                    origin.0 + 0x10F,
+                    origin.1 + 0x132,
+                    0x48,
+                    0x1D,
+                ) != 0
+                {
+                    refresh_prop_raw(ambient, assets, render, dest, variant, 3);
+                }
+                if rect_relation(
+                    rect.x,
+                    rect.y.saturating_add(rect.h),
+                    rect.w,
+                    1,
+                    origin.0 + 0x16D,
+                    origin.1 + 0x13F,
+                    0x9C,
+                    0x19,
+                ) != 0
+                {
+                    refresh_prop_raw(ambient, assets, render, dest, variant, 6);
+                }
+                if rect_relation(
+                    rect.x,
+                    rect.y.saturating_add(rect.h),
+                    rect.w,
+                    1,
+                    origin.0 + 0x207,
+                    origin.1 + 0x12F,
+                    0x41,
+                    0x20,
+                ) != 0
+                {
+                    refresh_prop_raw(ambient, assets, render, dest, variant, 9);
+                }
+            }
+        }
+        if rect_relation(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            origin.0 + 0x1BB,
+            origin.1 + 0x94,
+            0x16,
+            0x91,
+        ) != 0
+        {
+            draw_shared_raw(
+                render,
+                dest,
+                assets,
+                0x0D,
+                origin.0 + 0x1BB,
+                origin.1 + 0x94,
+            );
+        }
+        if rect_relation(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            origin.0 + 0x16E,
+            origin.1 + 0x7A,
+            0x94,
+            0x45,
+        ) != 0
+        {
+            draw_shared_raw(
+                render,
+                dest,
+                assets,
+                0x0C,
+                origin.0 + 0x16E,
+                origin.1 + 0x7A,
+            );
+        }
+        if rect_relation(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            origin.0 + 0x18D,
+            origin.1 + 0x117,
+            0x68,
+            0x26,
+        ) != 0
+        {
+            draw_shared_raw(
+                render,
+                dest,
+                assets,
+                0x0E,
+                origin.0 + 0x18D,
+                origin.1 + 0x117,
+            );
+        }
+    }
+    render.clip = saved_clip;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::corpus;
+    use crate::framebuffer::Framebuffer;
+    use crate::palette::ZERO;
+    use crate::render::DEFAULT_FLUSH_ORDER;
     use alloc::vec;
     use antics_assets::archive::Archive;
     struct ArchiveSource<'a>(&'a Archive);
@@ -698,6 +1152,10 @@ mod tests {
         let source = ArchiveSource(archive);
         ambient.set_assets(AmbientAssets::load(&source, holiday).unwrap());
         ambient
+    }
+
+    fn shipped_settings() -> Settings {
+        Settings::default()
     }
 
     #[test]
@@ -913,5 +1371,137 @@ mod tests {
         ambient.prop_pass(&mut render, &mut master).unwrap();
         assert_eq!(master.prop_phase, 3);
         assert_eq!(ambient.prop_frames, [1, 2, 0]);
+    }
+
+    #[test]
+    fn foam_level_maps_story_day_and_forced_draws_unconditionally() {
+        for &(day, expected) in &[
+            (1u8, 1u8),
+            (2, 1),
+            (3, 2),
+            (6, 5),
+            (7, 5),
+            (11, 5),
+            (255, 5),
+        ] {
+            assert_eq!(foam_level_for_day(day), expected);
+            assert!((1..=5).contains(&foam_level_for_day(day)));
+        }
+        let archive = archive();
+        let mut ambient = ambient_with_archive(&archive, false);
+        ambient.modes.layout_variant = Some(0);
+        ambient.scene_origin = (0, 0);
+        for &(day, expected) in &[(2u8, 1u8), (4, 3), (9, 5)] {
+            let mut settings = shipped_settings();
+            settings.num_days = day;
+            let mut render = Render::new(640, 480);
+            ambient.foam_pass(&mut render, &settings, true).unwrap();
+            assert_eq!(ambient.foam_level, expected);
+            assert_eq!(render.queue.pending(), 1);
+            let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+            render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
+            assert!(!framebuffer.dirty.is_empty());
+        }
+    }
+
+    #[test]
+    fn coverage_gate_controls_props_foam_and_holiday() {
+        let archive = archive();
+        let mut ambient = ambient_with_archive(&archive, true);
+        ambient.modes.layout_variant = Some(0);
+        ambient.scene_origin = (0, 0);
+        ambient.foam_level = 2;
+
+        let mut render = Render::new(640, 480);
+        let mut master = Master::default();
+        master.prop_phase = 1;
+        ambient.prop_pass(&mut render, &mut master).unwrap();
+        assert_eq!(render.queue.pending(), 0);
+
+        ambient.prop_pass(&mut render, &mut master).unwrap();
+        assert_eq!(render.queue.pending(), 0);
+
+        let full = Rect::new(0, 0, 640, 480);
+        render
+            .enqueue(
+                DrawOp {
+                    rect: full,
+                    source: BufferId::Shown,
+                    dest: BufferId::Compose,
+                    mode: MODE_PRESENT,
+                },
+                0,
+            )
+            .unwrap();
+        ambient.prop_pass(&mut render, &mut master).unwrap();
+        assert!(render.queue.pending() > 1);
+
+        let mut render = Render::new(640, 480);
+        ambient
+            .foam_pass(&mut render, &shipped_settings(), false)
+            .unwrap();
+        assert_eq!(render.queue.pending(), 0);
+        render
+            .enqueue(
+                DrawOp {
+                    rect: full,
+                    source: BufferId::Shown,
+                    dest: BufferId::Compose,
+                    mode: MODE_PRESENT,
+                },
+                0,
+            )
+            .unwrap();
+        ambient
+            .foam_pass(&mut render, &shipped_settings(), false)
+            .unwrap();
+        assert!(render.queue.pending() > 1);
+
+        ambient.holiday_id = 1;
+        ambient.modes.holiday_enabled = true;
+        let mut render = Render::new(640, 480);
+        ambient.holiday_pass(&mut render, false).unwrap();
+        assert_eq!(render.queue.pending(), 0);
+        render
+            .enqueue(
+                DrawOp {
+                    rect: full,
+                    source: BufferId::Shown,
+                    dest: BufferId::Compose,
+                    mode: MODE_PRESENT,
+                },
+                0,
+            )
+            .unwrap();
+        ambient.holiday_pass(&mut render, false).unwrap();
+        assert!(render.queue.pending() > 1);
+
+        ambient.modes.holiday_enabled = false;
+        let mut render = Render::new(640, 480);
+        render
+            .enqueue(
+                DrawOp {
+                    rect: full,
+                    source: BufferId::Shown,
+                    dest: BufferId::Compose,
+                    mode: MODE_PRESENT,
+                },
+                0,
+            )
+            .unwrap();
+        ambient.holiday_pass(&mut render, true).unwrap();
+        assert_eq!(render.queue.pending(), 1);
+
+        ambient.modes.holiday_enabled = true;
+        ambient.holiday_id = 0;
+        let mut render = Render::new(640, 480);
+        ambient.holiday_pass(&mut render, true).unwrap();
+        assert_eq!(render.queue.pending(), 0);
+
+        ambient.holiday_id = 1;
+        ambient.modes.scene_mode = SceneMode::Indoor;
+        let mut render = Render::new(640, 480);
+        ambient.holiday_pass(&mut render, true).unwrap();
+        assert_eq!(render.queue.pending(), 0);
     }
 }
