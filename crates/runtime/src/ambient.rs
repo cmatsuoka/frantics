@@ -1,0 +1,628 @@
+use alloc::string::String;
+
+use antics_assets::bmp::BitmapSet;
+
+use crate::error::Error;
+use crate::host::AssetSource;
+use crate::tables::{Tables, TAG_BACKGROUND_MOVIES, TAG_HOLIDAY_RECTS, TAG_WAVE_FRAME_TRACKS};
+pub const SHARED_BITMAP_NAME: &str = "BACKGRND.BMP";
+pub const FOAM_BITMAP_NAME: &str = "MRAFT.BMP";
+pub const HOLIDAY_BITMAP_NAME: &str = "HOLIDAY.BMP";
+
+pub const WAVE_SLOTS: usize = 30;
+pub const DRIFTER_SLOTS: usize = 15;
+pub const WAVE_BUDGETS: [u8; 4] = [30, 4, 2, 1];
+pub const DRIFTER_BUDGETS: [u8; 3] = [8, 4, 2];
+pub const WAVE_ACTIVITY_THRESHOLD: u16 = 100;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackgroundMovies {
+    pub day: [String; 3],
+    pub night: String,
+    pub intro: String,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HolidayAnchor {
+    pub sprite: u16,
+    pub dx: i32,
+    pub dy: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HolidayAnchors {
+    pub entries: [HolidayAnchor; 4],
+}
+
+impl HolidayAnchors {
+    pub fn for_id(&self, holiday_id: u8) -> Option<&HolidayAnchor> {
+        if (1..=4).contains(&holiday_id) {
+            self.entries.get((holiday_id - 1) as usize)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaveFrameTracks {
+    pub rows: [[i8; 8]; 3],
+}
+
+impl WaveFrameTracks {
+    pub fn for_type(&self, kind: u8) -> Option<&[i8; 8]> {
+        let index = match kind {
+            1 => 2,
+            2 => 1,
+            3 => 0,
+            _ => return None,
+        };
+        self.rows.get(index)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AmbientTables {
+    pub background: BackgroundMovies,
+    pub holiday: HolidayAnchors,
+    pub wave_tracks: WaveFrameTracks,
+}
+
+fn read_u16(data: &[u8], offset: usize) -> Option<u16> {
+    let lo = *data.get(offset)?;
+    let hi = *data.get(offset + 1)?;
+    Some(u16::from_le_bytes([lo, hi]))
+}
+
+fn parse_background_movies(section: &[u8]) -> Result<BackgroundMovies, Error> {
+    let count = *section.first().ok_or(Error::InvalidTables)? as usize;
+    let mut cursor = 1usize;
+    let mut day: [Option<String>; 3] = [None, None, None];
+    let mut night: Option<String> = None;
+    let mut intro: Option<String> = None;
+    let mut seen = [false; 5];
+    for _ in 0..count {
+        let role = *section.get(cursor).ok_or(Error::InvalidTables)?;
+        let len = *section.get(cursor + 1).ok_or(Error::InvalidTables)? as usize;
+        if len == 0 || role as usize >= seen.len() || seen[role as usize] {
+            return Err(Error::InvalidTables);
+        }
+        let start = cursor.checked_add(2).ok_or(Error::InvalidTables)?;
+        let end = start.checked_add(len).ok_or(Error::InvalidTables)?;
+        let bytes = section.get(start..end).ok_or(Error::InvalidTables)?;
+        if core::str::from_utf8(bytes).is_err() {
+            return Err(Error::InvalidTables);
+        }
+        let name = String::from(core::str::from_utf8(bytes).map_err(|_| Error::InvalidTables)?);
+        seen[role as usize] = true;
+        match role {
+            0 => day[0] = Some(name),
+            1 => day[1] = Some(name),
+            2 => day[2] = Some(name),
+            3 => night = Some(name),
+            4 => intro = Some(name),
+            _ => return Err(Error::InvalidTables),
+        }
+        cursor = end;
+    }
+    if cursor != section.len() || !seen.iter().all(|&present| present) {
+        return Err(Error::InvalidTables);
+    }
+    let day = [
+        day[0].take().ok_or(Error::InvalidTables)?,
+        day[1].take().ok_or(Error::InvalidTables)?,
+        day[2].take().ok_or(Error::InvalidTables)?,
+    ];
+    Ok(BackgroundMovies {
+        day,
+        night: night.ok_or(Error::InvalidTables)?,
+        intro: intro.ok_or(Error::InvalidTables)?,
+    })
+}
+
+fn parse_holiday_anchors(section: &[u8]) -> Result<HolidayAnchors, Error> {
+    if section.len() != 4 * 10 {
+        return Err(Error::InvalidTables);
+    }
+    let mut entries = [HolidayAnchor::default(); 4];
+    for (index, chunk) in section.chunks_exact(10).enumerate() {
+        let sprite = read_u16(chunk, 0).ok_or(Error::InvalidTables)?;
+        let dx = read_u16(chunk, 2).ok_or(Error::InvalidTables)? as i32;
+        let dy = read_u16(chunk, 4).ok_or(Error::InvalidTables)? as i32;
+        let w = read_u16(chunk, 6).ok_or(Error::InvalidTables)? as i32;
+        let h = read_u16(chunk, 8).ok_or(Error::InvalidTables)? as i32;
+        if w <= 0 || h <= 0 {
+            return Err(Error::InvalidTables);
+        }
+        entries[index] = HolidayAnchor {
+            sprite,
+            dx,
+            dy,
+            w,
+            h,
+        };
+    }
+    Ok(HolidayAnchors { entries })
+}
+
+fn parse_wave_tracks(section: &[u8]) -> Result<WaveFrameTracks, Error> {
+    if section.len() != 3 * 8 {
+        return Err(Error::InvalidTables);
+    }
+    let mut rows = [[0i8; 8]; 3];
+    for (row_index, chunk) in section.chunks_exact(8).enumerate() {
+        for (index, &byte) in chunk.iter().enumerate() {
+            rows[row_index][index] = byte as i8;
+        }
+        let row = &rows[row_index];
+        if row[7] != -1 || row[..7].iter().any(|&value| value < 0) {
+            return Err(Error::InvalidTables);
+        }
+    }
+    Ok(WaveFrameTracks { rows })
+}
+
+impl AmbientTables {
+    pub fn from_tables(tables: &Tables) -> Result<Self, Error> {
+        let background = parse_background_movies(
+            tables
+                .section(TAG_BACKGROUND_MOVIES)
+                .ok_or(Error::InvalidTables)?,
+        )?;
+        let holiday = parse_holiday_anchors(
+            tables
+                .section(TAG_HOLIDAY_RECTS)
+                .ok_or(Error::InvalidTables)?,
+        )?;
+        let wave_tracks = parse_wave_tracks(
+            tables
+                .section(TAG_WAVE_FRAME_TRACKS)
+                .ok_or(Error::InvalidTables)?,
+        )?;
+        Ok(Self {
+            background,
+            holiday,
+            wave_tracks,
+        })
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum SceneMode {
+    #[default]
+    Default,
+    Night,
+    Indoor,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneModes {
+    pub scene_mode: SceneMode,
+    pub layout_variant: Option<u8>,
+    pub gag_fx: bool,
+    pub foam_suppressed: bool,
+    pub holiday_enabled: bool,
+    pub placement_mask: u16,
+}
+
+impl Default for SceneModes {
+    fn default() -> Self {
+        Self {
+            scene_mode: SceneMode::Default,
+            layout_variant: None,
+            gag_fx: false,
+            foam_suppressed: false,
+            holiday_enabled: true,
+            placement_mask: 0xFFFF,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AmbientAssets {
+    pub shared: BitmapSet,
+    pub foam: BitmapSet,
+    pub holiday: Option<BitmapSet>,
+}
+
+impl AmbientAssets {
+    pub fn load(source: &dyn AssetSource, holiday_active: bool) -> Result<Self, Error> {
+        let shared = crate::resource::load_bitmap(source, SHARED_BITMAP_NAME)?;
+        let foam = crate::resource::load_bitmap(source, FOAM_BITMAP_NAME)?;
+        let holiday = if holiday_active {
+            crate::resource::load_bitmap(source, HOLIDAY_BITMAP_NAME).ok()
+        } else {
+            None
+        };
+        Ok(Self {
+            shared,
+            foam,
+            holiday,
+        })
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaveSlot {
+    pub active: bool,
+    pub x: i32,
+    pub y: i32,
+    pub kind: u8,
+    pub period: u16,
+    pub countdown: u16,
+    pub track_index: u8,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrifterSlot {
+    pub active: bool,
+    pub x: i32,
+    pub y: i32,
+    pub kind: u8,
+    pub period: u16,
+    pub countdown: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Backdrop {
+    Solid,
+    Movie(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneLayout {
+    pub backdrop: Backdrop,
+    pub layout_variant: u8,
+    pub origin: (i32, i32),
+    pub panorama_origin: (i32, i32),
+    pub wave_count: u8,
+    pub drifter_count: u8,
+    pub foam_level: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SceneBuildOutcome {
+    Preloaded,
+    Built(SceneLayout),
+}
+
+#[derive(Clone, Debug)]
+pub struct Ambient {
+    tables: AmbientTables,
+    assets: Option<AmbientAssets>,
+    preloaded: bool,
+    pub holiday_id: u8,
+    pub modes: SceneModes,
+    pub scene_origin: (i32, i32),
+    pub panorama_origin: (i32, i32),
+    pub foam_level: u8,
+    pub wave_count: u8,
+    pub drifter_count: u8,
+    pub wind: i8,
+    pub wave_budgets: [u8; 4],
+    pub drifter_budgets: [u8; 3],
+    pub waves: [WaveSlot; WAVE_SLOTS],
+    pub drifters: [DrifterSlot; DRIFTER_SLOTS],
+    pub prop_frames: [u8; 3],
+    last_layout: Option<SceneLayout>,
+}
+
+impl Ambient {
+    pub fn new(tables: AmbientTables) -> Self {
+        Self {
+            tables,
+            assets: None,
+            preloaded: false,
+            holiday_id: 0,
+            modes: SceneModes::default(),
+            scene_origin: (0, 0),
+            panorama_origin: (0, 0),
+            foam_level: 0,
+            wave_count: 0,
+            drifter_count: 0,
+            wind: 0,
+            wave_budgets: [0; 4],
+            drifter_budgets: [0; 3],
+            waves: [WaveSlot::default(); WAVE_SLOTS],
+            drifters: [DrifterSlot::default(); DRIFTER_SLOTS],
+            prop_frames: [2, 2, 2],
+            last_layout: None,
+        }
+    }
+
+    pub fn tables(&self) -> &AmbientTables {
+        &self.tables
+    }
+
+    pub fn assets(&self) -> Option<&AmbientAssets> {
+        self.assets.as_ref()
+    }
+
+    pub fn is_preloaded(&self) -> bool {
+        self.preloaded
+    }
+
+    pub fn set_assets(&mut self, assets: AmbientAssets) {
+        self.assets = Some(assets);
+        self.preloaded = true;
+    }
+
+    pub fn last_layout(&self) -> Option<&SceneLayout> {
+        self.last_layout.as_ref()
+    }
+
+    pub fn set_holiday(&mut self, holiday_id: u8) {
+        self.holiday_id = holiday_id;
+    }
+
+    pub fn reset_modes(&mut self) {
+        self.modes = SceneModes::default();
+    }
+
+    pub fn apply_gag_flags(&mut self, flags: u16, state: u16) {
+        if flags == 0xFFFF && state == 0xFFFF {
+            self.reset_modes();
+            return;
+        }
+        if flags & 0x0200 != 0 {
+            self.modes.layout_variant = Some(0);
+        }
+        if flags & 0x4000 != 0 {
+            self.modes.foam_suppressed = true;
+        }
+        if flags & 0x0010 != 0 {
+            self.modes.holiday_enabled = false;
+        }
+        if flags & 0x1000 != 0 {
+            self.modes.gag_fx = true;
+        }
+        if flags & 0x0800 != 0 {
+            self.modes.scene_mode = SceneMode::Night;
+        }
+        if flags & 0x2000 != 0 {
+            self.modes.scene_mode = SceneMode::Indoor;
+        }
+        if self.modes.placement_mask == 0xFFFF && (state & 0x3F) != 0 {
+            self.modes.placement_mask = 0;
+        }
+        if state & 0x20 == 0 {
+            if state & 0x10 != 0 {
+                self.modes.placement_mask = 2;
+            }
+        } else {
+            self.modes.placement_mask = 1;
+        }
+        if state & 1 != 0 {
+            self.modes.placement_mask |= 4;
+        }
+        if state & 2 != 0 {
+            self.modes.placement_mask |= 8;
+        }
+        if state & 4 != 0 {
+            self.modes.placement_mask |= 0x10;
+        }
+        if state & 8 != 0 {
+            self.modes.placement_mask |= 0x20;
+        }
+    }
+
+    pub fn preload(&mut self, source: &dyn AssetSource) -> Result<(), Error> {
+        if self.preloaded {
+            return Ok(());
+        }
+        let loaded = AmbientAssets::load(source, self.holiday_id != 0);
+        match loaded {
+            Ok(assets) => {
+                self.assets = Some(assets);
+                self.preloaded = true;
+                Ok(())
+            }
+            Err(error) => {
+                self.assets = None;
+                self.wave_count = 0;
+                self.drifter_count = 0;
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    struct EmptySource;
+
+    impl AssetSource for EmptySource {
+        fn load(&self, _name: &str) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    fn shipped_tables() -> AmbientTables {
+        AmbientTables::from_tables(&Tables::shipped_default()).unwrap()
+    }
+    #[test]
+    fn parses_shipped_ambient_tables() {
+        let tables = shipped_tables();
+        assert_eq!(
+            tables.background.day,
+            [
+                String::from("OCEAN00.SCR"),
+                String::from("OCEAN01.SCR"),
+                String::from("OCEAN02.SCR"),
+            ]
+        );
+        assert_eq!(tables.background.night, "NIGHT.SCR");
+        assert_eq!(tables.background.intro, "INTRO.SCR");
+        assert_eq!(
+            tables.holiday.for_id(1),
+            Some(&HolidayAnchor {
+                sprite: 0,
+                dx: 0x19B,
+                dy: 0x12A,
+                w: 40,
+                h: 34,
+            })
+        );
+        assert_eq!(
+            tables.holiday.for_id(2),
+            Some(&HolidayAnchor {
+                sprite: 2,
+                dx: 0x195,
+                dy: 0x10B,
+                w: 56,
+                h: 65,
+            })
+        );
+        assert_eq!(
+            tables.holiday.for_id(3),
+            Some(&HolidayAnchor {
+                sprite: 3,
+                dx: 0x16A,
+                dy: 0x9B,
+                w: 152,
+                h: 47,
+            })
+        );
+        assert_eq!(
+            tables.holiday.for_id(4),
+            Some(&HolidayAnchor {
+                sprite: 1,
+                dx: 0x14E,
+                dy: 0x11E,
+                w: 128,
+                h: 48,
+            })
+        );
+        assert_eq!(tables.holiday.for_id(0), None);
+        assert_eq!(tables.holiday.for_id(5), None);
+        assert_eq!(tables.wave_tracks.rows[0][0], 26);
+        assert_eq!(tables.wave_tracks.rows[1][0], 22);
+        assert_eq!(tables.wave_tracks.rows[2][0], 18);
+        assert_eq!(tables.wave_tracks.for_type(1).unwrap()[0], 18);
+        assert_eq!(tables.wave_tracks.for_type(2).unwrap()[0], 22);
+        assert_eq!(tables.wave_tracks.for_type(3).unwrap()[0], 26);
+        assert_eq!(tables.wave_tracks.for_type(0), None);
+        for kind in 1..=3 {
+            let track = tables.wave_tracks.for_type(kind).unwrap();
+            assert_eq!(track[7], -1);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_ambient_table_sections() {
+        let base = Tables::shipped_default();
+
+        let mut tables = base.clone();
+        tables.set_section(TAG_BACKGROUND_MOVIES, vec![]);
+        assert_eq!(
+            AmbientTables::from_tables(&tables),
+            Err(Error::InvalidTables)
+        );
+
+        let mut tables = base.clone();
+        tables.set_section(TAG_BACKGROUND_MOVIES, vec![1, 0, 0]);
+        assert_eq!(
+            AmbientTables::from_tables(&tables),
+            Err(Error::InvalidTables)
+        );
+
+        let mut tables = base.clone();
+        tables.set_section(TAG_BACKGROUND_MOVIES, vec![1, 5, 1, b'A']);
+        assert_eq!(
+            AmbientTables::from_tables(&tables),
+            Err(Error::InvalidTables)
+        );
+
+        let mut tables = base.clone();
+        tables.set_section(TAG_BACKGROUND_MOVIES, vec![2, 0, 1, b'A', 0, 1, b'B']);
+        assert_eq!(
+            AmbientTables::from_tables(&tables),
+            Err(Error::InvalidTables)
+        );
+
+        let mut tables = base.clone();
+        tables.set_section(TAG_BACKGROUND_MOVIES, vec![1, 0, 1, 0xFF]);
+        assert_eq!(
+            AmbientTables::from_tables(&tables),
+            Err(Error::InvalidTables)
+        );
+
+        let mut tables = base.clone();
+        tables.set_section(TAG_HOLIDAY_RECTS, vec![0; 39]);
+        assert_eq!(
+            AmbientTables::from_tables(&tables),
+            Err(Error::InvalidTables)
+        );
+
+        let mut tables = base.clone();
+        let mut zero_dim = base.section(TAG_HOLIDAY_RECTS).unwrap().to_vec();
+        zero_dim[6] = 0;
+        zero_dim[7] = 0;
+        tables.set_section(TAG_HOLIDAY_RECTS, zero_dim);
+        assert_eq!(
+            AmbientTables::from_tables(&tables),
+            Err(Error::InvalidTables)
+        );
+
+        let mut tables = base.clone();
+        tables.set_section(TAG_WAVE_FRAME_TRACKS, vec![0; 23]);
+        assert_eq!(
+            AmbientTables::from_tables(&tables),
+            Err(Error::InvalidTables)
+        );
+
+        let mut tables = base.clone();
+        let mut bad_terminator = base.section(TAG_WAVE_FRAME_TRACKS).unwrap().to_vec();
+        bad_terminator[7] = 0;
+        tables.set_section(TAG_WAVE_FRAME_TRACKS, bad_terminator);
+        assert_eq!(
+            AmbientTables::from_tables(&tables),
+            Err(Error::InvalidTables)
+        );
+
+        let mut tables = base;
+        let mut early_negative = tables.section(TAG_WAVE_FRAME_TRACKS).unwrap().to_vec();
+        early_negative[0] = 0xFF;
+        tables.set_section(TAG_WAVE_FRAME_TRACKS, early_negative);
+        assert_eq!(
+            AmbientTables::from_tables(&tables),
+            Err(Error::InvalidTables)
+        );
+    }
+
+    #[test]
+    fn preload_failure_disables_dependent_systems() {
+        let mut ambient = Ambient::new(shipped_tables());
+        assert_eq!(ambient.preload(&EmptySource), Err(Error::NotFound));
+        assert_eq!(ambient.wave_count, 0);
+        assert_eq!(ambient.drifter_count, 0);
+        assert!(ambient.assets().is_none());
+        assert!(!ambient.is_preloaded());
+    }
+
+    #[test]
+    fn mode_flags_and_gag_modes_reset_and_apply() {
+        let mut ambient = Ambient::new(shipped_tables());
+        assert_eq!(ambient.modes, SceneModes::default());
+        ambient.apply_gag_flags(0x0200, 0x3F);
+        assert_eq!(ambient.modes.layout_variant, Some(0));
+        assert_ne!(ambient.modes.placement_mask, 0xFFFF);
+        ambient.apply_gag_flags(0x7000, 0x20);
+        assert!(ambient.modes.foam_suppressed);
+        assert!(ambient.modes.gag_fx);
+        assert_eq!(ambient.modes.scene_mode, SceneMode::Indoor);
+        assert_eq!(ambient.modes.placement_mask, 1);
+        ambient.apply_gag_flags(0x0810, 0x10);
+        assert!(!ambient.modes.holiday_enabled);
+        assert_eq!(ambient.modes.scene_mode, SceneMode::Night);
+        ambient.reset_modes();
+        assert_eq!(ambient.modes, SceneModes::default());
+        ambient.apply_gag_flags(0xFFFF, 0xFFFF);
+        assert_eq!(ambient.modes, SceneModes::default());
+    }
+}
