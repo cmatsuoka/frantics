@@ -252,6 +252,10 @@ impl Runtime {
         &mut self.framebuffer
     }
 
+    pub fn render_mut(&mut self) -> &mut Render {
+        &mut self.render
+    }
+
     pub fn settings_mut(&mut self) -> &mut Settings {
         &mut self.settings
     }
@@ -278,6 +282,25 @@ impl Runtime {
 
     pub fn band(&self) -> u8 {
         self.scheduler.band()
+    }
+
+    pub fn base_scene(&self) -> u8 {
+        self.scheduler.base_scene()
+    }
+
+    pub fn pending_band(&self) -> Option<i8> {
+        self.scheduler.pending_band()
+    }
+
+    pub fn wipe_active(&self) -> bool {
+        self.scheduler.active_sprite().is_some()
+    }
+
+    pub fn current_record(&self) -> Option<Recipe> {
+        self.scheduler
+            .current_record()
+            .and_then(|index| self.scheduler.recipe(index))
+            .copied()
     }
 
     pub fn record_running(&self) -> bool {

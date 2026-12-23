@@ -6,11 +6,36 @@ const SCR_RECORDS = [
   "NIGHT.SCR", "OCEAN00.SCR", "OCEAN01.SCR", "OCEAN02.SCR", "INTRO.SCR",
   "JOFFICE.SCR", "ISLAND2.SCR", "ISLETEMP.SCR", "THEEND.SCR", "SUZBEACH.SCR",
 ];
-const PALETTE_RECORD = "JOHNCAST.PAL";
+
+// Layout of the u32 execution status block from antics_debug_ptr().
+const DBG = {
+  SCENE: 0, BAND: 1, BASE: 2, PENDING: 3, CURSOR: 4, LEN: 5, TYPE: 6,
+  RUNNING: 7, FRAME: 8, COOLDOWN: 9, WIPE: 10, REBUILDS: 11, STEPS: 12,
+  COUNT: 13,
+};
+
+const TICK_ERROR = 0x80000000;
+const HUD_INTERVAL_MS = 250;
+// Cap the per-frame time step so a backgrounded tab cannot trigger a
+// catch-up storm of replayed director steps when it resumes.
+const MAX_STEP_MS = 100;
 
 const statusEl = document.getElementById("status");
 const buttonsEl = document.getElementById("buttons");
 const presenter = new Presenter(document.getElementById("screen"));
+
+let wasm = null;
+let memory = null;
+let running = false;
+let rafHandle = 0;
+let virtualNow = 0;
+let lastReal = 0;
+let lastHud = 0;
+
+const runButton = document.createElement("button");
+runButton.textContent = "run";
+runButton.addEventListener("click", () => (running ? stopRun() : startRun()));
+buttonsEl.appendChild(runButton);
 
 function setStatus(text) {
   statusEl.textContent = text;
@@ -61,11 +86,70 @@ function present(wasm, memory) {
   wasm.antics_dirty_clear();
 }
 
+function recordLabel(type) {
+  if (type === 0xff) return "scene change";
+  if (type >= 0x65 && type <= 0x6f) return `gag 0x${type.toString(16)} (stub)`;
+  return "unknown";
+}
+
+function updateHud() {
+  const dbg = new Uint32Array(memory.buffer, wasm.antics_debug_ptr(), DBG.COUNT);
+  const len = dbg[DBG.LEN];
+  if (len === 0) {
+    setStatus("building first playlist…");
+    return;
+  }
+  const pending = dbg[DBG.PENDING] | 0;
+  const parts = [
+    `scene ${dbg[DBG.SCENE]} band ${dbg[DBG.BAND]}`,
+    `record ${dbg[DBG.CURSOR] + 1}/${len} ${recordLabel(dbg[DBG.TYPE])} ` +
+      (dbg[DBG.RUNNING] ? "running" : "waiting"),
+    `frame ${dbg[DBG.FRAME]} cooldown ${dbg[DBG.COOLDOWN]}`,
+    dbg[DBG.WIPE] ? "wipe active" : null,
+    pending >= 0 ? `band → ${pending}` : null,
+    `shows ${dbg[DBG.REBUILDS]}`,
+  ];
+  setStatus(parts.filter(Boolean).join(" | "));
+}
+
+function frame(real) {
+  if (!running) return;
+  const elapsed = Math.max(0, Math.min(real - lastReal, MAX_STEP_MS));
+  lastReal = real;
+  virtualNow += elapsed;
+  const flags = wasm.antics_tick(virtualNow);
+  if (flags & TICK_ERROR) {
+    stopRun();
+    setStatus(`tick failed: error ${flags & 0xff}`);
+    return;
+  }
+  present(wasm, memory);
+  if (real - lastHud >= HUD_INTERVAL_MS) {
+    lastHud = real;
+    updateHud();
+  }
+  rafHandle = requestAnimationFrame(frame);
+}
+
+function startRun() {
+  if (running) return;
+  running = true;
+  lastReal = performance.now();
+  runButton.textContent = "pause";
+  rafHandle = requestAnimationFrame(frame);
+}
+
+function stopRun() {
+  running = false;
+  cancelAnimationFrame(rafHandle);
+  runButton.textContent = "run";
+}
+
 async function main() {
   const response = await fetch("antics.wasm");
   const { instance } = await WebAssembly.instantiateStreaming(response);
-  const wasm = instance.exports;
-  const memory = wasm.memory;
+  wasm = instance.exports;
+  memory = wasm.memory;
   if (!memory) throw new Error("wasm memory not exported");
 
   // Upload the archive as two blobs; `antics_set_archive` copies the payloads
@@ -79,13 +163,20 @@ async function main() {
   wasm.antics_free(dataPtr, data.length);
   if (code !== 0) throw new Error(`set_archive failed: ${code}`);
 
-  code = callName(wasm, memory, (p, n) => wasm.antics_load_palette(p, n), PALETTE_RECORD);
-  if (code !== 0) throw new Error(`load_palette failed: ${code}`);
+  const now = performance.now();
+  virtualNow = now;
+  const date = new Date();
+  code = wasm.antics_init(
+    now, date.getFullYear(), date.getMonth() + 1, date.getDate(),
+    date.getHours(), date.getMinutes(),
+  );
+  if (code !== 0) throw new Error(`init failed: ${code}`);
 
   for (const name of SCR_RECORDS) {
     const button = document.createElement("button");
     button.textContent = name.replace(".SCR", "");
     button.addEventListener("click", () => {
+      stopRun();
       try {
         const result = callName(wasm, memory, (p, n) => wasm.antics_draw_scr(p, n), name);
         if (result !== 0) {
@@ -93,7 +184,7 @@ async function main() {
           return;
         }
         present(wasm, memory);
-        setStatus(`${name} — 640×480 stage, top-anchored (uncovered rows shown black)`);
+        setStatus(`${name} — paused inspection; press run to resume the show`);
       } catch (error) {
         setStatus(`${name}: ${error.message}`);
       }
@@ -101,11 +192,8 @@ async function main() {
     buttonsEl.appendChild(button);
   }
 
-  const first = callName(wasm, memory, (p, n) => wasm.antics_draw_scr(p, n), "OCEAN00.SCR");
-  if (first === 0) {
-    present(wasm, memory);
-    setStatus("OCEAN00.SCR — 640×480 stage, top-anchored");
-  }
+  updateHud();
+  startRun();
 }
 
 main().catch((error) => setStatus(`error: ${error.message}`));

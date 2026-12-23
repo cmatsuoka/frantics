@@ -1,24 +1,31 @@
 //! C ABI exported from the wasm module for the browser host.
 //!
-//! This is an early preview subset: the host uploads the archive, asks for
-//! the palette and one SCR to be decoded into an indexed 640×480
-//! framebuffer, then reads the framebuffer/palette/dirty outputs back out of
-//! linear memory. This preview subset predates the full runtime ABI and
-//! tick loop.
+//! The host uploads the archive, initializes the runtime with the
+//! current wall clock, then ticks with a monotonic millisecond clock.
+//! Frame output, dirty rectangles and the execution status block are
+//! read back through pointer exports; everything is a plain
+//! `extern "C"` function and the module has zero imports.
 
 use core::cell::UnsafeCell;
-use crate::alloc::{heap_alloc, heap_free};
 use core::slice;
 
-use alloc_lib::vec;
 use alloc_lib::vec::Vec;
 use antics_assets::archive::Archive;
 use antics_assets::pal::Palette;
 use antics_assets::scr::Scr;
+use antics_runtime::director::Runtime;
+use antics_runtime::error::Error as RuntimeError;
+use antics_runtime::framebuffer::{CANVAS_HEIGHT, CANVAS_WIDTH};
+use antics_runtime::host::{AssetSource, Clock, Date, Hm};
+use antics_runtime::render::BufferId;
+use antics_runtime::settings::Settings;
+use antics_runtime::Rect;
 
-const CANVAS_WIDTH: u16 = 640;
-const CANVAS_HEIGHT: u16 = 480;
+use crate::alloc::{heap_alloc, heap_free};
+
 const PAGE_SIZE: usize = 65_536;
+const TICK_ERROR: u32 = 0x8000_0000;
+const DEBUG_SLOTS: usize = 13;
 
 pub const ERR_NOT_INIT: i32 = -1;
 pub const ERR_INVALID_ARG: i32 = -2;
@@ -29,10 +36,50 @@ pub const ERR_UNSUPPORTED: i32 = -5;
 /// Everything the preview keeps alive between ABI calls.
 struct PreviewState {
     archive: Archive,
-    palette: [[u8; 3]; 16],
-    framebuffer: Vec<u8>,
-    dirty: [u16; 4],
-    dirty_count: u32,
+    runtime: Runtime,
+    date: Date,
+    hm: Hm,
+    dirty_staging: Vec<u16>,
+    debug_staging: Vec<u32>,
+}
+
+/// Read-only view of the uploaded archive for the runtime's loaders.
+struct ArchiveSource<'a>(&'a Archive);
+
+impl AssetSource for ArchiveSource<'_> {
+    fn load(&self, name: &str) -> Option<&[u8]> {
+        self.0.get(name).map(|record| record.payload.as_slice())
+    }
+}
+
+/// Wall clock handed to the runtime per call: monotonic milliseconds for
+/// the actor engine, calendar/time-of-day for rebuild seeds.
+struct WallClock {
+    now: u32,
+    date: Date,
+    hm: Hm,
+}
+
+impl Clock for WallClock {
+    fn now_ms(&self) -> u32 {
+        self.now
+    }
+
+    fn date(&self) -> Date {
+        self.date
+    }
+
+    fn time(&self) -> Hm {
+        self.hm
+    }
+}
+
+fn runtime_code(error: RuntimeError) -> i32 {
+    match error {
+        RuntimeError::NotFound => ERR_NOT_FOUND,
+        RuntimeError::Unsupported => ERR_UNSUPPORTED,
+        _ => ERR_FORMAT,
+    }
 }
 
 /// Single-threaded wasm global state; `UnsafeCell` avoids `static mut`
@@ -78,7 +125,7 @@ pub extern "C" fn antics_reset() {
     *state() = None;
 }
 
-/// Parse `map`/`data` and install the archive for subsequent preview calls.
+/// Parse `map`/`data`, install the archive, and construct the runtime.
 /// Returns 0 on success or a negative error code.
 #[no_mangle]
 pub extern "C" fn antics_set_archive(
@@ -99,22 +146,86 @@ pub extern "C" fn antics_set_archive(
         Ok(archive) => archive,
         Err(_) => return ERR_FORMAT,
     };
-    // Allocate the stage once so the pointer returned by `antics_fb_ptr`
-    // stays stable; drawing overwrites it in place.
-    let mut framebuffer = vec![0u8; CANVAS_WIDTH as usize * CANVAS_HEIGHT as usize];
-    framebuffer.shrink_to_fit();
+    let runtime = match Runtime::new(Settings::default()) {
+        Ok(runtime) => runtime,
+        Err(_) => return ERR_FORMAT,
+    };
     *state() = Some(PreviewState {
         archive,
-        palette: [[0; 3]; 16],
-        framebuffer,
-        dirty: [0; 4],
-        dirty_count: 0,
+        runtime,
+        date: Date::new(2000, 1, 1),
+        hm: Hm::new(12, 0),
+        dirty_staging: Vec::new(),
+        debug_staging: Vec::new(),
     });
     0
 }
 
-/// Load a palette record by name and store its 16 expanded RGB entries for
-/// the presenter.
+/// Run the startup sequence (palette, intro background, actor
+/// registration, sprite-table preload) with the host's wall clock.
+/// Returns 0 on success or a negative error code.
+#[no_mangle]
+pub extern "C" fn antics_init(
+    now_ms: u32,
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+) -> i32 {
+    let Some(state) = state().as_mut() else {
+        return ERR_NOT_INIT;
+    };
+    state.date = Date::new(year, month, day);
+    state.hm = Hm::new(hour, minute);
+    let PreviewState {
+        archive,
+        runtime,
+        date,
+        hm,
+        ..
+    } = state;
+    let wall = WallClock {
+        now: now_ms,
+        date: *date,
+        hm: *hm,
+    };
+    let source = ArchiveSource(&*archive);
+    match runtime.init(&source, &wall) {
+        Ok(()) => 0,
+        Err(error) => runtime_code(error),
+    }
+}
+
+/// Advance the actor clock and run every due director step. Returns bit 0
+/// set when the framebuffer holds dirty rectangles; on failure bit 31 is
+/// set with the absolute error code in the low bits.
+#[no_mangle]
+pub extern "C" fn antics_tick(now_ms: u32) -> u32 {
+    let Some(state) = state().as_mut() else {
+        return 0;
+    };
+    let PreviewState {
+        archive,
+        runtime,
+        date,
+        hm,
+        ..
+    } = state;
+    let wall = WallClock {
+        now: now_ms,
+        date: *date,
+        hm: *hm,
+    };
+    let source = ArchiveSource(&*archive);
+    match runtime.tick(&source, &wall) {
+        Ok(flags) => flags,
+        Err(error) => TICK_ERROR | runtime_code(error).unsigned_abs(),
+    }
+}
+
+/// Load a palette record by name and store its 16 expanded RGB entries
+/// for the presenter.
 #[no_mangle]
 pub extern "C" fn antics_load_palette(name_ptr: u32, name_len: u32) -> i32 {
     let name = match unsafe { input_name(name_ptr, name_len) } {
@@ -129,17 +240,17 @@ pub extern "C" fn antics_load_palette(name_ptr: u32, name_len: u32) -> i32 {
     };
     match Palette::parse(&record.payload) {
         Ok(palette) => {
-            state.palette = palette.rgb16();
+            state.runtime.framebuffer_mut().palette = palette.rgb16();
             0
         }
         Err(_) => ERR_FORMAT,
     }
 }
 
-/// Decode a scene record and compose it top-anchored into the 640×480
-/// framebuffer, marking the whole stage dirty. Rows not covered by a
-/// 640×350 backdrop are filled with the palette's black index (preview
-/// placeholder for the runtime's still-open backdrop-fill decision).
+/// Decode a scene record into the framebuffer for paused inspection:
+/// rows are copied top-anchored (uncovered rows take the palette's black
+/// index) and all three render planes are resynced so resuming the show
+/// continues from the inspected backdrop instead of stale content.
 #[no_mangle]
 pub extern "C" fn antics_draw_scr(name_ptr: u32, name_len: u32) -> i32 {
     let name = match unsafe { input_name(name_ptr, name_len) } {
@@ -159,15 +270,25 @@ pub extern "C" fn antics_draw_scr(name_ptr: u32, name_len: u32) -> i32 {
     if scr.width != CANVAS_WIDTH || scr.height > CANVAS_HEIGHT {
         return ERR_UNSUPPORTED;
     }
-    let fill = state
-        .palette
-        .iter()
-        .position(|rgb| *rgb == [0, 0, 0])
-        .unwrap_or(0) as u8;
-    state.framebuffer.fill(fill);
-    state.framebuffer[..scr.pixels.len()].copy_from_slice(&scr.pixels);
-    state.dirty = [0, 0, CANVAS_WIDTH, CANVAS_HEIGHT];
-    state.dirty_count = 1;
+    let runtime = &mut state.runtime;
+    {
+        let framebuffer = runtime.framebuffer_mut();
+        let fill = framebuffer
+            .palette
+            .iter()
+            .position(|rgb| *rgb == [0, 0, 0])
+            .unwrap_or(0) as u8;
+        framebuffer.pixels.fill(fill);
+        framebuffer.pixels[..scr.pixels.len()].copy_from_slice(&scr.pixels);
+        framebuffer.dirty_clear();
+        framebuffer.mark_dirty(Rect::new(0, 0, CANVAS_WIDTH as i32, CANVAS_HEIGHT as i32));
+    }
+    let render = runtime.render_mut();
+    for id in [BufferId::Shown, BufferId::Background, BufferId::Compose] {
+        let plane = render.buffers.get_mut(id);
+        plane.fill(0);
+        plane[..scr.pixels.len()].copy_from_slice(&scr.pixels);
+    }
     0
 }
 
@@ -175,18 +296,18 @@ pub extern "C" fn antics_draw_scr(name_ptr: u32, name_len: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn antics_fb_ptr() -> u32 {
     match state().as_ref() {
-        Some(state) => state.framebuffer.as_ptr() as u32,
+        Some(state) => state.runtime.framebuffer().pixels.as_ptr() as u32,
         None => 0,
     }
 }
 
-/// Native framebuffer width (fixed 640 for the preview stage).
+/// Native framebuffer width.
 #[no_mangle]
 pub extern "C" fn antics_fb_width() -> u16 {
     CANVAS_WIDTH
 }
 
-/// Native framebuffer height (fixed 480 for the preview stage).
+/// Native framebuffer height.
 #[no_mangle]
 pub extern "C" fn antics_fb_height() -> u16 {
     CANVAS_HEIGHT
@@ -196,35 +317,83 @@ pub extern "C" fn antics_fb_height() -> u16 {
 #[no_mangle]
 pub extern "C" fn antics_palette_ptr() -> u32 {
     match state().as_ref() {
-        Some(state) => state.palette.as_ptr() as u32,
+        Some(state) => state.runtime.framebuffer().palette.as_ptr() as u32,
         None => 0,
     }
 }
 
-/// Number of pending dirty rectangles (`[u16 x, y, w, h]` each).
+/// Number of pending dirty rectangles.
 #[no_mangle]
 pub extern "C" fn antics_dirty_count() -> u32 {
     match state().as_ref() {
-        Some(state) => state.dirty_count,
+        Some(state) => state.runtime.framebuffer().dirty.len() as u32,
         None => 0,
     }
 }
 
-/// Pointer to the dirty-rectangle array.
+/// Pointer to the staging copy of the dirty rectangles, each `[u16 x, y,
+/// w, h]`; rebuilt on every call from the runtime's rectangle list.
 #[no_mangle]
 pub extern "C" fn antics_dirty_ptr() -> u32 {
-    match state().as_ref() {
-        Some(state) => state.dirty.as_ptr() as u32,
-        None => 0,
-    }
+    let Some(state) = state().as_mut() else {
+        return 0;
+    };
+    let staging: Vec<u16> = state
+        .runtime
+        .framebuffer()
+        .dirty
+        .iter()
+        .flat_map(|rect| {
+            [
+                rect.x.clamp(0, u16::MAX as i32) as u16,
+                rect.y.clamp(0, u16::MAX as i32) as u16,
+                rect.w.clamp(0, u16::MAX as i32) as u16,
+                rect.h.clamp(0, u16::MAX as i32) as u16,
+            ]
+        })
+        .collect();
+    state.dirty_staging = staging;
+    state.dirty_staging.as_ptr() as u32
 }
 
 /// Clear pending dirty rectangles after the host has presented them.
 #[no_mangle]
 pub extern "C" fn antics_dirty_clear() {
     if let Some(state) = state().as_mut() {
-        state.dirty_count = 0;
+        state.runtime.framebuffer_mut().dirty_clear();
     }
+}
+
+/// Pointer to the execution status block, `u32[13]`:
+/// scene, band, base scene, pending band (-1 = none), cursor, playlist
+/// length, current record type (0xFFFFFFFF = none), running flag, frame
+/// counter, cooldown, wipe sprite active, rebuild count, step count.
+#[no_mangle]
+pub extern "C" fn antics_debug_ptr() -> u32 {
+    let Some(state) = state().as_mut() else {
+        return 0;
+    };
+    let runtime = &state.runtime;
+    let record = runtime.current_record();
+    let block = [
+        runtime.scene() as u32,
+        runtime.band() as u32,
+        runtime.base_scene() as u32,
+        runtime.pending_band().unwrap_or(-1) as i32 as u32,
+        runtime.cursor() as u32,
+        runtime.playlist().len() as u32,
+        record.map_or(u32::MAX, |record| record.type_id as u32),
+        runtime.record_running() as u32,
+        runtime.frame_counter(),
+        runtime.cooldown() as u32,
+        runtime.wipe_active() as u32,
+        runtime.rebuild_count(),
+        runtime.step_count(),
+    ];
+    debug_assert_eq!(block.len(), DEBUG_SLOTS);
+    state.debug_staging.clear();
+    state.debug_staging.extend_from_slice(&block);
+    state.debug_staging.as_ptr() as u32
 }
 
 /// Allocate `len` bytes in wasm linear memory for host uploads.
