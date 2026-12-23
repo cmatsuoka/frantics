@@ -425,6 +425,26 @@ impl Scheduler {
         self.cursor < self.playlist.len()
     }
 
+    /// Commits a completed record's follow-up scene and band directly. The
+    /// band clamps to the 0..7 range the animator operates on; shipped
+    /// commit values are already in range.
+    pub fn commit(&mut self, scene: u8, band: i8) {
+        self.scene = scene;
+        self.band = band.clamp(0, BAND_COUNT as i8 - 1) as u8;
+    }
+
+    /// Flips the record's not-running (armed) bit: `running` clears it when
+    /// the record activates, and setting it again marks completion.
+    pub fn set_running(&mut self, index: usize, running: bool) {
+        if let Some(record) = self.pool.get_mut(index) {
+            if running {
+                record.state &= !ARMED;
+            } else {
+                record.state |= ARMED;
+            }
+        }
+    }
+
     pub fn special_record(&self) -> Option<usize> {
         self.special
     }
