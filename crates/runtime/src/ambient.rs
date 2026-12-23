@@ -1092,6 +1092,9 @@ impl Ambient {
         Ok(SceneBuildOutcome::Built(layout))
     }
 
+    /// Runs the per-tick wave/prop/foam chain. The holiday overlay is
+    /// drawn separately so the director can place it after the wipe
+    /// sprite, matching the original frame ordering.
     pub fn tick(
         &mut self,
         render: &mut Render,
@@ -1123,7 +1126,6 @@ impl Ambient {
             self.prop_pass_inner(assets, render, master, false, BufferId::Shown)?;
             self.foam_pass_inner(assets, render, None, false, false, BufferId::Shown)?;
         }
-        self.holiday_pass_inner(assets, render, false)?;
         Ok(())
     }
 

@@ -212,6 +212,9 @@ impl Runtime {
             self.ran_playlist = true;
             self.rebuild_show(source, wall)?;
         }
+        // The holiday overlay paints over the transition sprite in the
+        // original frame order, so it must be drawn after the wipe draw.
+        self.ambient.holiday_pass(&mut self.render, false)?;
         self.render
             .flush(&render::DEFAULT_FLUSH_ORDER, &mut self.framebuffer);
         Ok(())
