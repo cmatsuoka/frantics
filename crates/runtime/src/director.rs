@@ -38,6 +38,8 @@ pub struct Runtime {
     ran_playlist: bool,
     rebuilds: u32,
     steps: u32,
+    #[cfg(test)]
+    wipe_draws: u32,
 }
 
 struct Driver<'a> {
@@ -77,6 +79,8 @@ impl Runtime {
             ran_playlist: false,
             rebuilds: 0,
             steps: 0,
+            #[cfg(test)]
+            wipe_draws: 0,
         })
     }
 
@@ -145,6 +149,10 @@ impl Runtime {
             self.scheduler.rng_mut(),
             &mut self.master,
         )?;
+        // The original draws the transition sprite inside its animator
+        // call, so only record paths that run the animator refresh it;
+        // a step that ends without one lets the sprite vanish.
+        let mut animator_sprite = None;
         loop {
             let Some(index) = self.scheduler.current_record() else {
                 self.rebuild_show(source, wall)?;
@@ -181,12 +189,12 @@ impl Runtime {
                     }
                 }
                 if !satisfied || bare {
-                    self.scheduler.tick_wipe(&mut self.master);
+                    animator_sprite = self.scheduler.tick_wipe(&mut self.master);
                 }
                 break;
             }
             if bare {
-                self.scheduler.tick_wipe(&mut self.master);
+                animator_sprite = self.scheduler.tick_wipe(&mut self.master);
             }
             if self.master.cooldown != 0 {
                 break;
@@ -214,7 +222,7 @@ impl Runtime {
             self.ran_playlist = true;
             self.rebuild_show(source, wall)?;
         }
-        if let Some(entry) = self.scheduler.active_sprite() {
+        if let Some(entry) = animator_sprite {
             self.draw_wipe(entry)?;
         }
         // The holiday overlay paints over the transition sprite in the
@@ -267,13 +275,20 @@ impl Runtime {
     /// selects a frame of the shared wipe object table, positioned at the
     /// scene origin plus the entry offset. The sprite composites over the
     /// object layer with the detail pass run over the full frame rect.
-    /// While the entry stays selected it is redrawn on every director
-    /// step: each draw publishes the freshly blitted region immediately
+    /// While the entry stays selected it is redrawn on every step that
+    /// runs the transition animator (the paths where the original calls
+    /// it): each draw publishes the freshly blitted region immediately
     /// and schedules a second publish one flush later, then restores the
     /// object layer from the background underlay — so the sprite stays
-    /// continuously on screen and the restored underlay is published only
-    /// one step after drawing stops.
+    /// continuously on screen while the animator runs and the restored
+    /// underlay is published only one step after drawing stops, which is
+    /// what makes it disappear once a gag body (or any other step that
+    /// skips the animator) stops refreshing it.
     fn draw_wipe(&mut self, entry: WipeEntry) -> Result<(), Error> {
+        #[cfg(test)]
+        {
+            self.wipe_draws = self.wipe_draws.wrapping_add(1);
+        }
         let Some(objects) = self.wipe_objects.as_ref() else {
             return Ok(());
         };
@@ -756,5 +771,97 @@ mod tests {
             "reached a live transition after {ticks} ticks"
         );
         dump(&runtime, "mid-wipe");
+    }
+
+    /// Compares the selected wipe sprite's rect between the presented
+    /// framebuffer and the background underlay: a difference means the
+    /// sprite is on screen, full equality means the delayed restore
+    /// published and it vanished.
+    fn wipe_sprite_on_screen(runtime: &Runtime) -> Option<bool> {
+        let entry = runtime.scheduler.active_sprite()?;
+        let frame = runtime
+            .wipe_objects
+            .as_ref()?
+            .frames
+            .get(entry.obj_index as usize)?;
+        let (origin_x, origin_y) = runtime.ambient.scene_origin;
+        let x = (origin_x + i32::from(entry.dx)).max(0);
+        let y = (origin_y + i32::from(entry.dy)).max(0);
+        let cols_start = ((x >> 3) << 3) as usize;
+        let cols_width = (((x & 7) + i32::from(frame.width) + 7) >> 3) << 3;
+        let cols_end = (cols_start as i32 + cols_width).min(640) as usize;
+        let rows = y as usize..(y + i32::from(frame.height)).min(480) as usize;
+        let background = runtime.render.buffers.get(BufferId::Background);
+        let mut differs = false;
+        for row in rows {
+            let start = row * 640;
+            for col in cols_start..cols_end {
+                if runtime.framebuffer.pixels[start + col] != background[start + col] {
+                    differs = true;
+                }
+            }
+        }
+        Some(differs)
+    }
+
+    #[test]
+    fn transition_sprite_vanishes_when_a_gag_body_takes_over() {
+        let (archive, mut wall, mut runtime) = boot();
+        let source = TestSource(&archive);
+
+        // Mid-transition the animator path runs every step, so the last
+        // selected entry is drawn and published on screen.
+        let mut ticks = 0;
+        loop {
+            assert!(ticks < 8_000, "reached a gate-wait transition");
+            ticks += 1;
+            let draws_before = runtime.wipe_draws;
+            advance(&mut runtime, &source, &mut wall, 50);
+            let waiting = !runtime.record_running() && runtime.wipe_active();
+            if waiting {
+                assert!(
+                    runtime.wipe_draws > draws_before,
+                    "sprite drawn while the animator runs"
+                );
+                let visible = wipe_sprite_on_screen(&runtime).expect("selected entry has a frame");
+                assert!(visible, "sprite visible while the animator runs");
+                break;
+            }
+        }
+
+        // Once a gag body (which the original's animator call skips)
+        // owns the record, the draw path stops refreshing the frozen
+        // pose: the delayed restore publishes the underlay one step
+        // later and the sprite disappears instead of standing on until
+        // the next transition jumps it elsewhere.
+        let mut gag_ticks = 0;
+        let mut draws_at_gag_start = None;
+        loop {
+            assert!(ticks < 16_000, "reached a running gag with a stale entry");
+            ticks += 1;
+            advance(&mut runtime, &source, &mut wall, 50);
+            let gag_running = runtime.record_running()
+                && runtime
+                    .current_record()
+                    .is_some_and(|record| record.type_id != BARE_SCENE_CHANGE)
+                && runtime.wipe_active();
+            if gag_running {
+                gag_ticks += 1;
+                draws_at_gag_start.get_or_insert(runtime.wipe_draws);
+                if gag_ticks == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            runtime.wipe_draws,
+            draws_at_gag_start.unwrap(),
+            "gag body steps never redraw the wipe sprite"
+        );
+        let visible = wipe_sprite_on_screen(&runtime).expect("selected entry has a frame");
+        assert!(
+            !visible,
+            "the delayed restore publishes the underlay so the sprite vanishes"
+        );
     }
 }
