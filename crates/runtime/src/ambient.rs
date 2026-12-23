@@ -4,10 +4,13 @@ use antics_assets::bmp::{BitmapSet, Frame};
 
 use crate::dirty::Rect;
 use crate::error::Error;
+use crate::framebuffer::Framebuffer;
 use crate::host::AssetSource;
 use crate::render::{
-    blit_sprite, BlitFlags, BufferId, Clip, DrawOp, Render, SourceImage, MODE_PRESENT,
+    blit_sprite, BlitFlags, BufferId, Clip, DrawOp, Render, SourceImage, DEFAULT_FLUSH_ORDER,
+    MODE_PRESENT,
 };
+use crate::rng::Rng;
 use crate::settings::Settings;
 use crate::tables::{Tables, TAG_BACKGROUND_MOVIES, TAG_HOLIDAY_RECTS, TAG_WAVE_FRAME_TRACKS};
 use crate::time::Master;
@@ -428,6 +431,36 @@ fn rect_relation(x: i32, y: i32, w: i32, h: i32, rx: i32, ry: i32, rw: i32, rh: 
     contained + overlap
 }
 
+fn spawn_position(
+    rng: &mut Rng,
+    base_x: i32,
+    base_y: i32,
+    jitter_x: i32,
+    jitter_y: i32,
+    frame: Option<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    let mut jx = jitter_x;
+    let mut jy = jitter_y;
+    if let Some((width, height)) = frame {
+        jx = jx.saturating_sub(width);
+        jy = jy.saturating_sub(height);
+    }
+    if jx < 0 || jy < 0 {
+        return None;
+    }
+    let x = if jx == 0 {
+        base_x
+    } else {
+        base_x.saturating_add((rng.next_u16() as i32) % jx)
+    };
+    let y = if jy == 0 {
+        base_y
+    } else {
+        base_y.saturating_add((rng.next_u16() as i32) % jy)
+    };
+    Some((x, y))
+}
+
 fn frame_valid(frame: &Frame) -> bool {
     let Some(len) = (frame.width as usize).checked_mul(frame.height as usize) else {
         return false;
@@ -640,6 +673,379 @@ impl Ambient {
                 Err(error)
             }
         }
+    }
+
+    fn ensure_holiday_asset(&mut self, source: &dyn AssetSource) {
+        if self.holiday_id == 0 {
+            return;
+        }
+        let needs_load = self
+            .assets
+            .as_ref()
+            .map(|assets| assets.holiday.is_none())
+            .unwrap_or(false);
+        if !needs_load {
+            return;
+        }
+        if let Ok(holiday) = crate::resource::load_bitmap(source, HOLIDAY_BITMAP_NAME) {
+            if let Some(assets) = self.assets.as_mut() {
+                assets.holiday = Some(holiday);
+            }
+        }
+    }
+
+    fn initial_origin(&self, rng: &mut Rng, variant: u8) -> (i32, i32) {
+        let raw_mask = self.modes.placement_mask;
+        let mask = if raw_mask == 0xFFFF { 0 } else { raw_mask };
+        if mask & 2 == 0 {
+            if mask & 1 == 0 {
+                let (mut base_x, mut base_y, mut jitter_x, mut jitter_y) = if variant == 1 {
+                    (0xA8u16, 0xFFu16, 0x6Fu16, 0x3Bu16)
+                } else {
+                    (0x43u16, 0xFFu16, 0xE2u16, 0x81u16)
+                };
+                if mask != 0 {
+                    if mask == 0x10 || mask == 0x20 || mask == 0x30 {
+                        base_y = jitter_y / 2 + 0xFF;
+                    }
+                    if ((mask & 4) == 0 || (mask & 0x10) == 0)
+                        && ((mask & 8) == 0 || (mask & 0x20) == 0)
+                    {
+                        jitter_y /= 2;
+                    }
+                    if mask == 8 || mask == 0x20 || mask == 0x28 {
+                        base_x = base_x.wrapping_add(jitter_x / 2);
+                    }
+                    if (((mask & 4) == 0) || ((mask & 8) == 0))
+                        && (((mask & 0x10) == 0) || ((mask & 0x20) == 0))
+                    {
+                        jitter_x /= 2;
+                    }
+                }
+                spawn_position(
+                    rng,
+                    base_x as i32,
+                    base_y as i32,
+                    jitter_x as i32,
+                    jitter_y as i32,
+                    None,
+                )
+                .unwrap_or((0, 0))
+            } else {
+                (0x11, 0x135)
+            }
+        } else {
+            (0x121, 299)
+        }
+    }
+
+    pub fn scene_build(
+        &mut self,
+        source: &dyn AssetSource,
+        settings: &Settings,
+        slot: u8,
+        holiday_id: u8,
+        rng: &mut Rng,
+        render: &mut Render,
+        framebuffer: &mut Framebuffer,
+        master: &mut Master,
+    ) -> Result<SceneBuildOutcome, Error> {
+        self.holiday_id = holiday_id;
+        if !self.preloaded {
+            self.preload(source)?;
+            return Ok(SceneBuildOutcome::Preloaded);
+        }
+        self.ensure_holiday_asset(source);
+        let assets = self.assets.take().ok_or(Error::NotFound)?;
+        let result = self.scene_build_inner(
+            &assets,
+            source,
+            settings,
+            slot,
+            rng,
+            render,
+            framebuffer,
+            master,
+        );
+        self.assets = Some(assets);
+        result
+    }
+
+    fn scene_build_inner(
+        &mut self,
+        assets: &AmbientAssets,
+        source: &dyn AssetSource,
+        settings: &Settings,
+        slot: u8,
+        rng: &mut Rng,
+        render: &mut Render,
+        framebuffer: &mut Framebuffer,
+        master: &mut Master,
+    ) -> Result<SceneBuildOutcome, Error> {
+        let width = render.buffers.width;
+        let height = render.buffers.height;
+        if width <= 0 || height <= 0 {
+            return Err(Error::InvalidInput);
+        }
+        render.clip.reset(width, height);
+
+        let solid = !settings.background || self.modes.scene_mode == SceneMode::Indoor;
+        let backdrop = if solid {
+            crate::render::clear(render.buffers.get_mut(BufferId::Background), 0);
+            let full = Rect::new(0, 0, width, height);
+            render
+                .buffers
+                .copy(BufferId::Background, BufferId::Shown, full);
+            Backdrop::Solid
+        } else {
+            let name = if self.modes.scene_mode == SceneMode::Default && slot < 12 {
+                let index = (rng.next_u16() % 3) as usize;
+                self.tables.background.day[index].clone()
+            } else {
+                self.tables.background.night.clone()
+            };
+            let scr = crate::resource::load_scene(source, &name)?;
+            if scr.width as i32 != width || scr.height as i32 > height {
+                return Err(Error::Unsupported);
+            }
+            let row_len = scr.width as usize;
+            let expected = row_len
+                .checked_mul(scr.height as usize)
+                .ok_or(Error::InvalidInput)?;
+            if scr.pixels.len() < expected {
+                return Err(Error::InvalidInput);
+            }
+            let full = Rect::new(0, 0, width, height);
+            crate::render::clear(render.buffers.get_mut(BufferId::Background), 0);
+            {
+                let background = render.buffers.get_mut(BufferId::Background);
+                let width_usize = width as usize;
+                for y in 0..scr.height as usize {
+                    let Some(dst_start) = y.checked_mul(width_usize) else {
+                        return Err(Error::InvalidInput);
+                    };
+                    let Some(src_start) = y.checked_mul(row_len) else {
+                        return Err(Error::InvalidInput);
+                    };
+                    let Some(dst_end) = dst_start.checked_add(row_len) else {
+                        return Err(Error::InvalidInput);
+                    };
+                    let Some(src_end) = src_start.checked_add(row_len) else {
+                        return Err(Error::InvalidInput);
+                    };
+                    let Some(dst_row) = background.get_mut(dst_start..dst_end) else {
+                        return Err(Error::InvalidInput);
+                    };
+                    let Some(src_row) = scr.pixels.get(src_start..src_end) else {
+                        return Err(Error::InvalidInput);
+                    };
+                    dst_row.copy_from_slice(src_row);
+                }
+            }
+            render
+                .buffers
+                .copy(BufferId::Background, BufferId::Shown, full);
+            Backdrop::Movie(name)
+        };
+
+        if self.modes.layout_variant.is_none() {
+            self.modes.layout_variant = Some((rng.next_u16() & 1) as u8);
+        }
+        let variant = self.modes.layout_variant.unwrap_or(0) & 1;
+
+        let (origin_x, origin_y) = self.initial_origin(rng, variant);
+        let origin_x = origin_x.wrapping_sub(0x121);
+        let origin_y = origin_y.wrapping_sub(0x117);
+        self.scene_origin = (origin_x, origin_y);
+        self.panorama_origin = if self.modes.scene_mode == SceneMode::Indoor {
+            (0, 0)
+        } else {
+            (origin_x.wrapping_add(1), origin_y)
+        };
+
+        if self.modes.scene_mode != SceneMode::Indoor {
+            self.foam_pass_inner(
+                assets,
+                render,
+                Some(settings),
+                true,
+                true,
+                BufferId::Background,
+            )?;
+            draw_shared_raw(
+                render,
+                BufferId::Background,
+                assets,
+                0,
+                origin_x + 0x121,
+                origin_y + 0x117,
+            );
+            if variant == 1 {
+                draw_shared_raw(
+                    render,
+                    BufferId::Background,
+                    assets,
+                    1,
+                    origin_x + 0xFA,
+                    origin_y + 0x12F,
+                );
+                draw_shared_raw(
+                    render,
+                    BufferId::Background,
+                    assets,
+                    2,
+                    origin_x + 0x97,
+                    origin_y + 0x148,
+                );
+            }
+            master.prop_phase = 0;
+            self.prop_frames = [2, 2, 2];
+            self.prop_pass_inner(assets, render, master, false, BufferId::Background)?;
+            draw_shared_raw(
+                render,
+                BufferId::Background,
+                assets,
+                0x0E,
+                origin_x + 0x18D,
+                origin_y + 0x117,
+            );
+            draw_shared_raw(
+                render,
+                BufferId::Background,
+                assets,
+                0x0D,
+                origin_x + 0x1BB,
+                origin_y + 0x94,
+            );
+            draw_shared_raw(
+                render,
+                BufferId::Background,
+                assets,
+                0x0C,
+                origin_x + 0x16E,
+                origin_y + 0x7A,
+            );
+        }
+
+        let full = Rect::new(0, 0, width, height);
+        render
+            .buffers
+            .copy(BufferId::Background, BufferId::Shown, full);
+        enqueue_present(render, full)?;
+
+        self.wave_count = if settings.waves && !self.modes.gag_fx {
+            WAVE_SLOTS as u8
+        } else {
+            0
+        };
+        self.drifter_count = if settings.clouds {
+            DRIFTER_SLOTS as u8
+        } else {
+            0
+        };
+
+        if self.modes.scene_mode != SceneMode::Indoor {
+            self.prop_pass_inner(assets, render, master, true, BufferId::Shown)?;
+            self.foam_pass_inner(assets, render, None, false, true, BufferId::Shown)?;
+            self.holiday_pass_inner(assets, render, true)?;
+        }
+
+        render.flush(&DEFAULT_FLUSH_ORDER, framebuffer);
+
+        let layout = SceneLayout {
+            backdrop,
+            layout_variant: variant,
+            origin: self.scene_origin,
+            panorama_origin: self.panorama_origin,
+            wave_count: self.wave_count,
+            drifter_count: self.drifter_count,
+            foam_level: self.foam_level,
+        };
+        self.last_layout = Some(layout.clone());
+        Ok(SceneBuildOutcome::Built(layout))
+    }
+
+    pub fn tick(
+        &mut self,
+        render: &mut Render,
+        framebuffer: &mut Framebuffer,
+        master: &mut Master,
+    ) -> Result<(), Error> {
+        if self.modes.scene_mode == SceneMode::Indoor {
+            return Ok(());
+        }
+        let Some(assets) = self.assets.take() else {
+            return Ok(());
+        };
+        let result = self.tick_inner(&assets, render, framebuffer, master);
+        self.assets = Some(assets);
+        result
+    }
+
+    fn tick_inner(
+        &mut self,
+        assets: &AmbientAssets,
+        render: &mut Render,
+        framebuffer: &mut Framebuffer,
+        master: &mut Master,
+    ) -> Result<(), Error> {
+        if !self.modes.gag_fx {
+            self.prop_pass_inner(assets, render, master, false, BufferId::Shown)?;
+            self.foam_pass_inner(assets, render, None, false, false, BufferId::Shown)?;
+        }
+        self.holiday_pass_inner(assets, render, false)?;
+        render.flush(&DEFAULT_FLUSH_ORDER, framebuffer);
+        Ok(())
+    }
+
+    pub fn forced_pass(
+        &mut self,
+        render: &mut Render,
+        framebuffer: &mut Framebuffer,
+        master: &mut Master,
+    ) -> Result<(), Error> {
+        if self.modes.scene_mode == SceneMode::Indoor {
+            return Ok(());
+        }
+        let Some(assets) = self.assets.take() else {
+            return Ok(());
+        };
+        let result = self.forced_pass_inner(&assets, render, master);
+        self.assets = Some(assets);
+        if result.is_ok() {
+            render.flush(&DEFAULT_FLUSH_ORDER, framebuffer);
+        }
+        result
+    }
+
+    fn forced_pass_inner(
+        &mut self,
+        assets: &AmbientAssets,
+        render: &mut Render,
+        master: &mut Master,
+    ) -> Result<(), Error> {
+        self.prop_pass_inner(assets, render, master, true, BufferId::Shown)?;
+        self.foam_pass_inner(assets, render, None, false, true, BufferId::Shown)?;
+        Ok(())
+    }
+
+    pub fn forced_holiday(
+        &mut self,
+        render: &mut Render,
+        framebuffer: &mut Framebuffer,
+    ) -> Result<(), Error> {
+        if self.modes.scene_mode == SceneMode::Indoor {
+            return Ok(());
+        }
+        let Some(assets) = self.assets.take() else {
+            return Ok(());
+        };
+        let result = self.holiday_pass_inner(&assets, render, true);
+        self.assets = Some(assets);
+        if result.is_ok() {
+            render.flush(&DEFAULT_FLUSH_ORDER, framebuffer);
+        }
+        result
     }
 
     pub fn prop_pass(&mut self, render: &mut Render, master: &mut Master) -> Result<(), Error> {
@@ -1116,11 +1522,12 @@ fn detail_pass(
 mod tests {
     use super::*;
     use crate::corpus;
-    use crate::framebuffer::Framebuffer;
     use crate::palette::ZERO;
-    use crate::render::DEFAULT_FLUSH_ORDER;
+    use alloc::string::String;
     use alloc::vec;
+    use alloc::vec::Vec;
     use antics_assets::archive::Archive;
+    use antics_assets::scr::Scr;
     struct ArchiveSource<'a>(&'a Archive);
 
     impl AssetSource for ArchiveSource<'_> {
@@ -1134,6 +1541,17 @@ mod tests {
     impl AssetSource for EmptySource {
         fn load(&self, _name: &str) -> Option<&[u8]> {
             None
+        }
+    }
+
+    struct BytesSource(Vec<(String, Vec<u8>)>);
+
+    impl AssetSource for BytesSource {
+        fn load(&self, name: &str) -> Option<&[u8]> {
+            self.0
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, bytes)| bytes.as_slice())
         }
     }
 
@@ -1158,6 +1576,35 @@ mod tests {
         Settings::default()
     }
 
+    fn build_from_preloaded(
+        ambient: &mut Ambient,
+        archive: &Archive,
+        settings: &Settings,
+        slot: u8,
+        holiday: u8,
+        rng: &mut Rng,
+    ) -> (SceneLayout, Render, Framebuffer, Master) {
+        let source = ArchiveSource(archive);
+        let mut render = Render::new(640, 480);
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        let mut master = Master::default();
+        let outcome = ambient
+            .scene_build(
+                &source,
+                settings,
+                slot,
+                holiday,
+                rng,
+                &mut render,
+                &mut framebuffer,
+                &mut master,
+            )
+            .unwrap();
+        match outcome {
+            SceneBuildOutcome::Built(layout) => (layout, render, framebuffer, master),
+            SceneBuildOutcome::Preloaded => panic!("expected full layout"),
+        }
+    }
     #[test]
     fn parses_shipped_ambient_tables() {
         let tables = shipped_tables();
@@ -1316,6 +1763,193 @@ mod tests {
         assert_eq!(ambient.drifter_count, 0);
         assert!(ambient.assets().is_none());
         assert!(!ambient.is_preloaded());
+    }
+
+    #[test]
+    fn scene_build_preloads_once_then_lays_out() {
+        let archive = archive();
+        let source = ArchiveSource(&archive);
+        let mut ambient = Ambient::new(shipped_tables());
+        let mut settings = shipped_settings();
+        settings.background = false;
+        settings.waves = false;
+        settings.clouds = false;
+        ambient.modes.layout_variant = Some(0);
+        ambient.modes.placement_mask = 2;
+        let mut rng = Rng::new();
+        let mut render = Render::new(640, 480);
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        let mut master = Master::default();
+        assert_eq!(
+            ambient
+                .scene_build(
+                    &source,
+                    &settings,
+                    5,
+                    0,
+                    &mut rng,
+                    &mut render,
+                    &mut framebuffer,
+                    &mut master,
+                )
+                .unwrap(),
+            SceneBuildOutcome::Preloaded
+        );
+        assert!(ambient.is_preloaded());
+        let outcome = ambient
+            .scene_build(
+                &source,
+                &settings,
+                5,
+                0,
+                &mut rng,
+                &mut render,
+                &mut framebuffer,
+                &mut master,
+            )
+            .unwrap();
+        assert!(matches!(outcome, SceneBuildOutcome::Built(_)));
+    }
+
+    #[test]
+    fn scene_build_composes_scenery_into_background_plane() {
+        let archive = archive();
+        let mut settings = shipped_settings();
+        settings.waves = false;
+        settings.clouds = false;
+        let mut ambient = ambient_with_archive(&archive, false);
+        ambient.modes.layout_variant = Some(0);
+        ambient.modes.placement_mask = 2;
+        let mut rng = Rng::new();
+        let (layout, render, _, _) =
+            build_from_preloaded(&mut ambient, &archive, &settings, 5, 0, &mut rng);
+        assert!(matches!(layout.backdrop, Backdrop::Movie(_)));
+        let background = render.buffers.get(BufferId::Background);
+        let shown = render.buffers.get(BufferId::Shown);
+        assert_eq!(background, shown);
+        let frame = ambient
+            .assets()
+            .unwrap()
+            .shared
+            .frames
+            .get(0x0C)
+            .expect("scenery frame");
+        let anchor_x = layout.origin.0 + 0x16E;
+        let anchor_y = layout.origin.1 + 0x7A;
+        let mut found = false;
+        for row in 0..frame.height as usize {
+            for col in 0..frame.width as usize {
+                let pixel = frame.pixels[row * frame.width as usize + col];
+                if pixel == 0 {
+                    continue;
+                }
+                let index =
+                    (anchor_y + row as i32) as usize * 640 + (anchor_x + col as i32) as usize;
+                assert_eq!(background[index], pixel);
+                assert_eq!(shown[index], pixel);
+                found = true;
+                break;
+            }
+            if found {
+                break;
+            }
+        }
+        assert!(found, "scenery frame has no opaque pixel");
+    }
+
+    #[test]
+    fn backdrop_selection_follows_settings_mode_and_slot() {
+        let archive = archive();
+        let source = ArchiveSource(&archive);
+        let mut settings = shipped_settings();
+        settings.waves = false;
+        settings.clouds = false;
+
+        let mut ambient = ambient_with_archive(&archive, false);
+        let expected_index = {
+            let mut probe = Rng::new();
+            (probe.next_u16() % 3) as usize
+        };
+        let mut rng = Rng::new();
+        let (day_layout, _, _, _) =
+            build_from_preloaded(&mut ambient, &archive, &settings, 5, 0, &mut rng);
+        assert_eq!(
+            day_layout.backdrop,
+            Backdrop::Movie(ambient.tables().background.day[expected_index].clone())
+        );
+        assert!(
+            matches!(day_layout.backdrop, Backdrop::Movie(ref name) if name.starts_with("OCEAN"))
+        );
+
+        let mut ambient = ambient_with_archive(&archive, false);
+        let mut rng = Rng::new();
+        let (evening_layout, _, _, _) =
+            build_from_preloaded(&mut ambient, &archive, &settings, 12, 0, &mut rng);
+        assert_eq!(
+            evening_layout.backdrop,
+            Backdrop::Movie(String::from("NIGHT.SCR"))
+        );
+
+        let mut ambient = ambient_with_archive(&archive, false);
+        ambient.modes.scene_mode = SceneMode::Night;
+        ambient.modes.layout_variant = Some(0);
+        ambient.modes.placement_mask = 2;
+        let mut rng = Rng::new();
+        let (night_layout, _, _, _) =
+            build_from_preloaded(&mut ambient, &archive, &settings, 5, 0, &mut rng);
+        assert_eq!(
+            night_layout.backdrop,
+            Backdrop::Movie(String::from("NIGHT.SCR"))
+        );
+
+        let mut ambient = ambient_with_archive(&archive, false);
+        let mut no_background = settings.clone();
+        no_background.background = false;
+        ambient.modes.layout_variant = Some(1);
+        ambient.modes.placement_mask = 2;
+        let mut rng = Rng::new();
+        let (solid_layout, render, framebuffer, _) =
+            build_from_preloaded(&mut ambient, &archive, &no_background, 5, 0, &mut rng);
+        assert_eq!(solid_layout.backdrop, Backdrop::Solid);
+        assert_eq!(render.clip, Clip::full(640, 480));
+        assert_eq!(solid_layout.origin, (0, 20));
+        assert_eq!(solid_layout.panorama_origin, (1, 20));
+        let _ = framebuffer;
+
+        let mut ambient = ambient_with_archive(&archive, false);
+        ambient.modes.scene_mode = SceneMode::Indoor;
+        ambient.modes.layout_variant = Some(0);
+        ambient.modes.placement_mask = 2;
+        let mut rng = Rng::new();
+        let (indoor_layout, _, indoor_framebuffer, _) =
+            build_from_preloaded(&mut ambient, &archive, &settings, 5, 0, &mut rng);
+        assert_eq!(indoor_layout.backdrop, Backdrop::Solid);
+        assert_eq!(indoor_layout.panorama_origin, (0, 0));
+        assert!(indoor_framebuffer.pixels.iter().all(|&pixel| pixel == 0));
+        let _ = source;
+    }
+
+    #[test]
+    fn layout_coin_flip_uses_one_bit_when_unset() {
+        let archive = archive();
+        let mut settings = shipped_settings();
+        settings.background = false;
+        settings.waves = false;
+        settings.clouds = false;
+        let expected = (Rng::new().next_u16() & 1) as u8;
+        let mut ambient = ambient_with_archive(&archive, false);
+        ambient.modes.layout_variant = None;
+        ambient.modes.placement_mask = 2;
+        let mut rng = Rng::new();
+        let (layout, _, _, _) =
+            build_from_preloaded(&mut ambient, &archive, &settings, 5, 0, &mut rng);
+        assert_eq!(layout.layout_variant, expected);
+        assert_eq!(ambient.modes.layout_variant, Some(expected));
+
+        ambient.modes.layout_variant = Some(1);
+        let (layout, _, _, _) =
+            build_from_preloaded(&mut ambient, &archive, &settings, 5, 0, &mut rng);
+        assert_eq!(layout.layout_variant, 1);
     }
 
     #[test]
@@ -1503,5 +2137,138 @@ mod tests {
         let mut render = Render::new(640, 480);
         ambient.holiday_pass(&mut render, true).unwrap();
         assert_eq!(render.queue.pending(), 0);
+    }
+
+    #[test]
+    fn malformed_frames_and_assets_are_guarded() {
+        let archive = archive();
+        let source = ArchiveSource(&archive);
+        let assets = AmbientAssets::load(&source, true).unwrap();
+        let mut tables = shipped_tables();
+        tables.holiday.entries[0].sprite = u16::MAX;
+        let mut ambient = Ambient::new(tables);
+        ambient.set_assets(assets);
+        ambient.scene_origin = (0, 0);
+        ambient.holiday_id = 1;
+        ambient.modes.layout_variant = Some(0);
+        let mut render = Render::new(640, 480);
+        ambient.holiday_pass(&mut render, true).unwrap();
+        assert_eq!(render.queue.pending(), 0);
+
+        let bad = BytesSource(vec![
+            (String::from("BACKGRND.BMP"), vec![1, 2, 3]),
+            (String::from("MRAFT.BMP"), vec![4, 5, 6]),
+        ]);
+        let mut ambient = Ambient::new(shipped_tables());
+        assert!(ambient.preload(&bad).is_err());
+        assert_eq!(ambient.wave_count, 0);
+        assert_eq!(ambient.drifter_count, 0);
+    }
+
+    #[test]
+    fn custom_table_names_drive_the_generic_scene_build() {
+        let archive = archive();
+        let source = ArchiveSource(&archive);
+        let mut blob_tables = Tables::shipped_default();
+        let mut movies = Vec::new();
+        movies.push(5u8);
+        for (role, name) in [
+            (0u8, "CUSTOM0.SCR"),
+            (1, "CUSTOM1.SCR"),
+            (2, "CUSTOM2.SCR"),
+            (3, "CUSTOMNIGHT.SCR"),
+            (4, "CUSTOMINTRO.SCR"),
+        ] {
+            movies.push(role);
+            movies.push(name.len() as u8);
+            movies.extend_from_slice(name.as_bytes());
+        }
+        blob_tables.set_section(TAG_BACKGROUND_MOVIES, movies);
+
+        let mut entries = Vec::new();
+        entries.extend_from_slice(&archive.get("BACKGRND.BMP").unwrap().payload);
+        entries.extend_from_slice(&archive.get("MRAFT.BMP").unwrap().payload);
+        entries.extend_from_slice(&archive.get("HOLIDAY.BMP").unwrap().payload);
+        let mut custom_source = Vec::new();
+        custom_source.push((String::from("CUSTOM0.SCR"), {
+            let scr = Scr::parse(&archive.get("OCEAN00.SCR").unwrap().payload).unwrap();
+            scr.encode().unwrap()
+        }));
+        custom_source.push((String::from("CUSTOM1.SCR"), {
+            let scr = Scr::parse(&archive.get("OCEAN01.SCR").unwrap().payload).unwrap();
+            scr.encode().unwrap()
+        }));
+        custom_source.push((String::from("CUSTOM2.SCR"), {
+            let scr = Scr::parse(&archive.get("OCEAN02.SCR").unwrap().payload).unwrap();
+            scr.encode().unwrap()
+        }));
+        custom_source.push((String::from("CUSTOMNIGHT.SCR"), {
+            let scr = Scr::parse(&archive.get("NIGHT.SCR").unwrap().payload).unwrap();
+            scr.encode().unwrap()
+        }));
+        custom_source.push((String::from("CUSTOMINTRO.SCR"), {
+            let scr = Scr::parse(&archive.get("INTRO.SCR").unwrap().payload).unwrap();
+            scr.encode().unwrap()
+        }));
+        custom_source.push((
+            String::from(SHARED_BITMAP_NAME),
+            archive.get(SHARED_BITMAP_NAME).unwrap().payload.clone(),
+        ));
+        custom_source.push((
+            String::from(FOAM_BITMAP_NAME),
+            archive.get(FOAM_BITMAP_NAME).unwrap().payload.clone(),
+        ));
+        custom_source.push((
+            String::from(HOLIDAY_BITMAP_NAME),
+            archive.get(HOLIDAY_BITMAP_NAME).unwrap().payload.clone(),
+        ));
+        let custom = BytesSource(custom_source);
+        let tables = AmbientTables::from_tables(&blob_tables).unwrap();
+        assert_eq!(tables.background.day[0], "CUSTOM0.SCR");
+        let mut ambient = Ambient::new(tables);
+        let mut settings = shipped_settings();
+        settings.waves = false;
+        settings.clouds = false;
+        ambient.modes.layout_variant = Some(0);
+        ambient.modes.placement_mask = 2;
+        let mut rng = Rng::new();
+        let mut render = Render::new(640, 480);
+        let mut framebuffer = Framebuffer::new(640, 480, ZERO);
+        let mut master = Master::default();
+        assert_eq!(
+            ambient
+                .scene_build(
+                    &custom,
+                    &settings,
+                    5,
+                    0,
+                    &mut rng,
+                    &mut render,
+                    &mut framebuffer,
+                    &mut master,
+                )
+                .unwrap(),
+            SceneBuildOutcome::Preloaded
+        );
+        let outcome = ambient
+            .scene_build(
+                &custom,
+                &settings,
+                12,
+                0,
+                &mut rng,
+                &mut render,
+                &mut framebuffer,
+                &mut master,
+            )
+            .unwrap();
+        match outcome {
+            SceneBuildOutcome::Built(layout) => assert_eq!(
+                layout.backdrop,
+                Backdrop::Movie(String::from("CUSTOMNIGHT.SCR"))
+            ),
+            _ => panic!("expected scene layout"),
+        }
+        let _ = source;
     }
 }
