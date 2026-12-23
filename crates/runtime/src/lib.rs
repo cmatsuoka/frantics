@@ -139,6 +139,7 @@ mod tests {
 
         let night = resource::load_scene(&source, "NIGHT.SCR").unwrap();
         scene::compose_backdrop(&mut render, &mut framebuffer, &night).unwrap();
+        render.flush(&render::DEFAULT_FLUSH_ORDER, &mut framebuffer);
         let image = visual::Image {
             width: 640,
             height: 480,
@@ -156,6 +157,7 @@ mod tests {
 
         let office = resource::load_scene(&source, "JOFFICE.SCR").unwrap();
         scene::compose_backdrop(&mut render, &mut framebuffer, &office).unwrap();
+        render.flush(&render::DEFAULT_FLUSH_ORDER, &mut framebuffer);
         let image = visual::Image {
             width: 640,
             height: 480,
@@ -191,6 +193,7 @@ mod tests {
             assert!(rect.bottom() <= y + frame.height as i32);
             assert!(rect.right() <= 640 && rect.bottom() <= 480);
         }
+        render.flush(&render::DEFAULT_FLUSH_ORDER, &mut framebuffer);
         let image = visual::Image {
             width: 640,
             height: 480,

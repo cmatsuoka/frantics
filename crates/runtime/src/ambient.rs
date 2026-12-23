@@ -7,8 +7,7 @@ use crate::error::Error;
 use crate::framebuffer::Framebuffer;
 use crate::host::AssetSource;
 use crate::render::{
-    blit_sprite, fill_rect, BlitFlags, BufferId, Clip, DrawOp, Render, SourceImage,
-    DEFAULT_FLUSH_ORDER, MODE_PRESENT,
+    blit_sprite, fill_rect, BlitFlags, BufferId, Clip, DrawOp, Render, SourceImage, MODE_PRESENT,
 };
 use crate::rng::Rng;
 use crate::settings::Settings;
@@ -905,7 +904,7 @@ impl Ambient {
         slot: u8,
         rng: &mut Rng,
         render: &mut Render,
-        framebuffer: &mut Framebuffer,
+        _framebuffer: &mut Framebuffer,
         master: &mut Master,
     ) -> Result<SceneBuildOutcome, Error> {
         let width = render.buffers.width;
@@ -1080,8 +1079,6 @@ impl Ambient {
             self.holiday_pass_inner(assets, render, true)?;
         }
 
-        render.flush(&DEFAULT_FLUSH_ORDER, framebuffer);
-
         let layout = SceneLayout {
             backdrop,
             layout_variant: variant,
@@ -1117,7 +1114,7 @@ impl Ambient {
         &mut self,
         assets: &AmbientAssets,
         render: &mut Render,
-        framebuffer: &mut Framebuffer,
+        _framebuffer: &mut Framebuffer,
         rng: &mut Rng,
         master: &mut Master,
     ) -> Result<(), Error> {
@@ -1127,14 +1124,13 @@ impl Ambient {
             self.foam_pass_inner(assets, render, None, false, false, BufferId::Shown)?;
         }
         self.holiday_pass_inner(assets, render, false)?;
-        render.flush(&DEFAULT_FLUSH_ORDER, framebuffer);
         Ok(())
     }
 
     pub fn forced_pass(
         &mut self,
         render: &mut Render,
-        framebuffer: &mut Framebuffer,
+        _framebuffer: &mut Framebuffer,
         rng: &mut Rng,
         master: &mut Master,
     ) -> Result<(), Error> {
@@ -1146,9 +1142,6 @@ impl Ambient {
         };
         let result = self.forced_pass_inner(&assets, render, rng, master);
         self.assets = Some(assets);
-        if result.is_ok() {
-            render.flush(&DEFAULT_FLUSH_ORDER, framebuffer);
-        }
         result
     }
 
@@ -1169,7 +1162,7 @@ impl Ambient {
     pub fn forced_holiday(
         &mut self,
         render: &mut Render,
-        framebuffer: &mut Framebuffer,
+        _framebuffer: &mut Framebuffer,
     ) -> Result<(), Error> {
         if self.modes.scene_mode == SceneMode::Indoor {
             return Ok(());
@@ -1179,9 +1172,6 @@ impl Ambient {
         };
         let result = self.holiday_pass_inner(&assets, render, true);
         self.assets = Some(assets);
-        if result.is_ok() {
-            render.flush(&DEFAULT_FLUSH_ORDER, framebuffer);
-        }
         result
     }
 
@@ -2041,6 +2031,7 @@ mod tests {
     use super::*;
     use crate::corpus;
     use crate::palette::ZERO;
+    use crate::render::DEFAULT_FLUSH_ORDER;
     use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;

@@ -863,16 +863,20 @@ impl Scheduler {
         }
     }
 
-    pub fn tick_wipe(&mut self, master: &mut Master) -> Option<WipeEntry> {
-        if master.wipe_gate != 0 {
-            return None;
-        }
+    /// Runs the gated advancement half of the transition animator: wipe
+    /// pick, pending-band adoption, band stepping and the picked-table
+    /// cursor walk. Returns whether any advancement happened, which is
+    /// what reloads the wipe tick gate.
+    fn advance_wipe(&mut self) -> bool {
+        let mut advanced = false;
         if self.cached_list.is_none() && self.scene != self.base_scene {
             self.cached_list = self.tables.transition_list(self.scene, self.base_scene);
         }
         if let Some(list_index) = self.cached_list {
             if self.wipe_cursor.is_none() {
-                let picked = self.pick_wipe(list_index, self.scene)?;
+                let Some(picked) = self.pick_wipe(list_index, self.scene) else {
+                    return advanced;
+                };
                 let params = self.tables.wipe_param(picked);
                 self.wipe_target_band = params.target_band;
                 self.wipe_post_band = params.post_band;
@@ -887,12 +891,14 @@ impl Scheduler {
                 } else {
                     self.picked_wipe = None;
                     self.wipe_cursor = None;
+                    self.sprite = None;
                     self.band = self.wipe_post_band;
                     self.scene = self.wipe_next_scene;
                     if self.wipe_next_scene == self.base_scene {
                         self.cached_list = None;
                     }
                 }
+                advanced = true;
             }
         }
         if let Some(request) = self.pending_band {
@@ -905,6 +911,7 @@ impl Scheduler {
                 } else {
                     self.wipe_target_band = request as u8;
                 }
+                advanced = true;
             }
         }
         if self.band != self.wipe_target_band {
@@ -929,28 +936,47 @@ impl Scheduler {
                 };
                 self.sprite = self.row_entry(wipe_id as u16, self.band);
             }
+            advanced = true;
         }
         if let Some(cursor) = self.wipe_cursor {
             if self.band == self.wipe_target_band {
-                let picked = self.picked_wipe?;
-                let rows = self.tables.wipe_rows(picked)?;
-                self.sprite = rows.get(cursor).copied();
-                if cursor + 1 >= rows.len() {
-                    self.band = self.wipe_post_band;
-                    self.scene = self.wipe_next_scene;
-                    self.wipe_cursor = None;
-                    self.picked_wipe = None;
-                    if self.wipe_next_scene == self.base_scene {
-                        self.cached_list = None;
+                let Some(picked) = self.picked_wipe else {
+                    return advanced;
+                };
+                let Some(rows) = self.tables.wipe_rows(picked) else {
+                    return advanced;
+                };
+                match rows.get(cursor) {
+                    Some(entry) => {
+                        self.sprite = Some(*entry);
+                        self.wipe_cursor = Some(cursor + 1);
                     }
-                } else {
-                    self.wipe_cursor = Some(cursor + 1);
+                    None => {
+                        self.band = self.wipe_post_band;
+                        self.scene = self.wipe_next_scene;
+                        self.wipe_cursor = None;
+                        self.picked_wipe = None;
+                        self.sprite = None;
+                        if self.wipe_next_scene == self.base_scene {
+                            self.cached_list = None;
+                        }
+                    }
                 }
+                advanced = true;
             }
         }
-        let sprite = self.sprite?;
-        master.request_wipe();
-        Some(sprite)
+        advanced
+    }
+
+    /// Steps the wipe animator once. The gate paces advancement only;
+    /// while a sprite entry is selected it is returned on every call so
+    /// the caller redraws it on every director step, and only actual
+    /// advancement reloads the gate.
+    pub fn tick_wipe(&mut self, master: &mut Master) -> Option<WipeEntry> {
+        if master.wipe_gate == 0 && self.advance_wipe() {
+            master.request_wipe();
+        }
+        self.sprite
     }
 }
 
@@ -1171,6 +1197,8 @@ mod tests {
     fn wipe_transition_steps_bands_and_walks_the_picked_table() {
         let mut scheduler = shipped_scheduler();
         let mut master = Master::default();
+        assert_eq!(scheduler.tick_wipe(&mut master), None);
+        assert_eq!(master.wipe_gate, 0, "no advancement means no reload");
         assert!(!scheduler.request(2, -1));
         assert_eq!(scheduler.base_scene(), 2);
         let first = scheduler.tick_wipe(&mut master).unwrap();
@@ -1182,7 +1210,14 @@ mod tests {
         assert_eq!(scheduler.wipe_next_scene(), 5);
         assert_eq!(scheduler.band(), 7);
         assert_eq!(master.wipe_gate, WIPE_GATE_RELOAD);
-        assert!(scheduler.tick_wipe(&mut master).is_none());
+        // The gate paces advancement only: the selected entry is returned
+        // on every call between band steps, without advancing or
+        // reloading the gate.
+        assert_eq!(scheduler.tick_wipe(&mut master), Some(first));
+        master.fire();
+        assert_eq!(scheduler.tick_wipe(&mut master), Some(first));
+        assert_eq!(scheduler.band(), 7);
+        assert_eq!(master.wipe_gate, WIPE_GATE_RELOAD - 1);
 
         for expected in [6u8, 5] {
             for _ in 0..WIPE_GATE_RELOAD {
@@ -1192,6 +1227,8 @@ mod tests {
             assert_eq!(scheduler.band(), expected);
         }
         assert_eq!(scheduler.scene(), 1);
+        let held = scheduler.tables().wipe_rows(1).unwrap()[0];
+        assert_eq!(scheduler.tick_wipe(&mut master), Some(held));
         for index in 1..16 {
             for _ in 0..WIPE_GATE_RELOAD {
                 master.fire();
@@ -1203,9 +1240,17 @@ mod tests {
                 assert_eq!(scheduler.scene(), 1);
             }
         }
+        // Reading past the last entry reaches the zero sentinel: that call
+        // adopts the next scene and clears the selected sprite, so the
+        // animator stops redrawing and the caller gets no sprite.
+        for _ in 0..WIPE_GATE_RELOAD {
+            master.fire();
+        }
+        assert_eq!(scheduler.tick_wipe(&mut master), None);
         assert_eq!(scheduler.scene(), 5);
         assert_eq!(scheduler.band(), 5);
         assert_eq!(scheduler.base_scene(), 2);
+        assert_eq!(scheduler.tick_wipe(&mut master), None);
     }
 
     #[test]

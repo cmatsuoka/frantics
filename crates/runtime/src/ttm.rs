@@ -2287,6 +2287,8 @@ mod tests {
         let second = registry.tick_node(&mut node, &mut state, &mut host, &mut rng, 1);
         assert!(second.finished && !second.advanced);
         assert_eq!(host.frames_drawn, 1);
+        host.render
+            .flush(&crate::render::DEFAULT_FLUSH_ORDER, &mut host.framebuffer);
         assert_eq!(host.framebuffer.palette[0], [168, 0, 168]);
         let mut used = [false; 16];
         for &pixel in &host.framebuffer.pixels {

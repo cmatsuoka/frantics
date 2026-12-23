@@ -10,7 +10,7 @@ use crate::render::{
 
 pub fn compose_backdrop(
     render: &mut Render,
-    framebuffer: &mut Framebuffer,
+    _framebuffer: &mut Framebuffer,
     scr: &Scr,
 ) -> Result<Rect, Error> {
     let width = render.buffers.width;
@@ -55,13 +55,12 @@ pub fn compose_backdrop(
     render
         .buffers
         .copy(BufferId::Background, BufferId::Shown, full);
-    render.flush(&crate::render::DEFAULT_FLUSH_ORDER, framebuffer);
     Ok(full)
 }
 
 pub fn compose_sprite(
     render: &mut Render,
-    framebuffer: &mut Framebuffer,
+    _framebuffer: &mut Framebuffer,
     frame: &Frame,
     x: i32,
     y: i32,
@@ -123,7 +122,6 @@ pub fn compose_sprite(
         },
         0,
     )?;
-    render.flush(&crate::render::DEFAULT_FLUSH_ORDER, framebuffer);
     Ok(Some(rect))
 }
 
@@ -194,6 +192,7 @@ mod tests {
         let mut render = Render::new(640, 480);
         let mut framebuffer = Framebuffer::new(640, 480, ZERO);
         let rect = compose_backdrop(&mut render, &mut framebuffer, &scr).unwrap();
+        render.flush(&crate::render::DEFAULT_FLUSH_ORDER, &mut framebuffer);
         assert_eq!(rect, Rect::new(0, 0, 640, 480));
         for y in 0..scr.height as usize {
             let start = y * 640;
@@ -214,6 +213,7 @@ mod tests {
         let mut render = Render::new(640, 480);
         let mut framebuffer = Framebuffer::new(640, 480, ZERO);
         compose_backdrop(&mut render, &mut framebuffer, &scr).unwrap();
+        render.flush(&crate::render::DEFAULT_FLUSH_ORDER, &mut framebuffer);
         assert_eq!(framebuffer.pixels, scr.pixels);
     }
 
@@ -225,6 +225,7 @@ mod tests {
         let mut render = Render::new(640, 480);
         let mut framebuffer = Framebuffer::new(640, 480, ZERO);
         compose_backdrop(&mut render, &mut framebuffer, &backdrop).unwrap();
+        render.flush(&crate::render::DEFAULT_FLUSH_ORDER, &mut framebuffer);
         framebuffer.dirty_clear();
         let rect = compose_sprite(
             &mut render,
@@ -236,6 +237,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        render.flush(&crate::render::DEFAULT_FLUSH_ORDER, &mut framebuffer);
         assert_eq!(rect, opaque_bbox(frame, 50, 60, None));
         let x8 = rect.x >> 3;
         let w8 = ((rect.x & 7) + rect.w + 7) >> 3;

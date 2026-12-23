@@ -87,6 +87,8 @@ impl Runtime {
         self.framebuffer.palette = resource::load_palette(source, "JOHNCAST.PAL")?;
         let intro = resource::load_scene(source, "INTRO.SCR")?;
         scene::compose_backdrop(&mut self.render, &mut self.framebuffer, &intro)?;
+        self.render
+            .flush(&render::DEFAULT_FLUSH_ORDER, &mut self.framebuffer);
         self.clock = time::Clock::new(wall.now_ms());
         self.clock.set_actor(MASTER_SLOT, MASTER_PERIOD_MS);
         self.clock.set_actor(DIRECTOR_SLOT, TIMER_PERIOD_MS);
@@ -256,11 +258,13 @@ impl Runtime {
     /// Draws the wipe row's curtain sprite: the row table's `obj_index`
     /// selects a frame of the shared wipe object table, positioned at the
     /// scene origin plus the entry offset. The sprite composites over the
-    /// object layer with the detail pass run over the full frame rect;
-    /// the frame region is presented immediately and again one flush
-    /// later, while the object layer is restored from the background
-    /// underlay — so the sprite shows for one frame and the restored
-    /// region is published on the next.
+    /// object layer with the detail pass run over the full frame rect.
+    /// While the entry stays selected it is redrawn on every director
+    /// step: each draw publishes the freshly blitted region immediately
+    /// and schedules a second publish one flush later, then restores the
+    /// object layer from the background underlay — so the sprite stays
+    /// continuously on screen and the restored underlay is published only
+    /// one step after drawing stops.
     fn draw_wipe(&mut self, entry: WipeEntry) -> Result<(), Error> {
         let Some(objects) = self.wipe_objects.as_ref() else {
             return Ok(());
