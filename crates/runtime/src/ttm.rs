@@ -27,6 +27,8 @@ pub const OP_ALIAS_DRAW: u16 = 0xC061;
 
 const OP_PAGE_END: u16 = 0x0FF0;
 
+const MAX_RUN_DEPTH: u32 = 256;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SpawnEntry {
     pub class: u16,
@@ -781,6 +783,21 @@ pub fn run_page_stream(
     rng: &mut Rng,
     page: i32,
 ) -> bool {
+    run_page_stream_at(object, node, state, host, rng, page, 0)
+}
+
+fn run_page_stream_at(
+    object: &mut TtmObject,
+    node: &mut TtmNode,
+    state: &mut TtmState,
+    host: &mut dyn TtmHost,
+    rng: &mut Rng,
+    page: i32,
+    depth: u32,
+) -> bool {
+    if depth > MAX_RUN_DEPTH {
+        return false;
+    }
     let Some(count) = object.page_records(page).map(<[TtmRecord]>::len) else {
         return false;
     };
@@ -828,7 +845,7 @@ pub fn run_page_stream(
             );
         } else {
             let handled = main_dispatch(
-                opcode, x, y, p2, p3, p4, p5, p6, text, idle, object, node, state, host, rng,
+                opcode, x, y, p2, p3, p4, p5, p6, text, idle, object, node, state, host, rng, depth,
             );
             if !handled {
                 f1xx_fallback(opcode, text, state);
@@ -865,6 +882,7 @@ fn main_dispatch(
     state: &mut TtmState,
     host: &mut dyn TtmHost,
     rng: &mut Rng,
+    depth: u32,
 ) -> bool {
     match opcode {
         0x0010 => {}
@@ -981,7 +999,7 @@ fn main_dispatch(
             state.special_origin = (x, y);
             let was_clear = !state.reposition;
             let target = object.lookup(p2);
-            let _ = run_page_stream(object, node, state, host, rng, target);
+            let _ = run_page_stream_at(object, node, state, host, rng, target, depth + 1);
             if was_clear && state.reposition {
                 state.reposition = false;
             }
@@ -2105,6 +2123,57 @@ mod tests {
 
         run_page_stream(&mut object, &mut node, &mut state, &mut host, &mut rng, 1);
         assert!(!object.resource_cell(node.resource_select));
+    }
+
+    #[test]
+    fn self_referencing_spawn_cycle_stops_at_the_depth_budget() {
+        let pages = vec![Some(page(vec![
+            record_words(0x1101, &[7]),
+            record_words(0xC051, &[1]),
+            record_words(0x3003, &[0, 0, 7]),
+        ]))];
+        let mut object = TtmObject::from_pages(1, b"CYCLE.TTM", 1, pages);
+        let mut node = TtmNode::new(1, 0, 0);
+        let mut state = TtmState::new();
+        let mut host = TraceHost::default();
+        let mut rng = Rng::new();
+        assert_eq!(object.lookup(7), 0);
+        assert!(run_page_stream(
+            &mut object,
+            &mut node,
+            &mut state,
+            &mut host,
+            &mut rng,
+            0
+        ));
+        assert_eq!(host.sounds, vec![1; MAX_RUN_DEPTH as usize + 1]);
+        assert_eq!(state.nest_count, 0);
+        assert_eq!(state.lookup, -1);
+    }
+
+    #[test]
+    fn run_past_the_depth_budget_executes_nothing() {
+        let pages = vec![Some(page(vec![record_words(0xC051, &[1])]))];
+        let mut object = TtmObject::from_pages(1, b"DEEP.TTM", 1, pages);
+        let mut node = TtmNode::new(1, 0, 0);
+        let mut state = TtmState::new();
+        let mut host = TraceHost::default();
+        let mut rng = Rng::new();
+        state.lookup = 42;
+        let ran = run_page_stream_at(
+            &mut object,
+            &mut node,
+            &mut state,
+            &mut host,
+            &mut rng,
+            0,
+            MAX_RUN_DEPTH + 1,
+        );
+        assert!(!ran);
+        assert!(host.sounds.is_empty());
+        assert!(host.presents.is_empty());
+        assert_eq!(state.lookup, 42);
+        assert_eq!(state.nest_count, 0);
     }
 
     struct ArchiveSource<'a>(&'a Archive);
