@@ -152,14 +152,19 @@ impl Runtime {
                 // advances the scene/band toward the request.
                 if self.scheduler.request(record.gate_scene, record.gate_band) {
                     self.scheduler.set_running(index, true);
-                    let wait = self
-                        .scheduler
-                        .rng_mut()
-                        .next_below(COOLDOWN_RANGE)
-                        .unwrap_or(0);
-                    self.master.cooldown = COOLDOWN_MIN + wait;
-                    self.scheduler.reset_wipe();
-                    if record.type_id != BARE_SCENE_CHANGE {
+                    if record.type_id == BARE_SCENE_CHANGE {
+                        let wait = self
+                            .scheduler
+                            .rng_mut()
+                            .next_below(COOLDOWN_RANGE)
+                            .unwrap_or(0);
+                        self.master.cooldown = COOLDOWN_MIN + wait;
+                        self.scheduler.reset_wipe();
+                    } else {
+                        // Gags defer their ADS execution; a fixed cooldown
+                        // stands in for the not-yet-implemented done test
+                        // without drawing shared RNG or touching wipe state.
+                        self.master.cooldown = COOLDOWN_MIN;
                         self.ambient.apply_gag_flags(record.flags, record.state);
                     }
                 }
@@ -279,7 +284,7 @@ impl Runtime {
         self.scheduler
             .current_record()
             .and_then(|index| self.scheduler.recipe(index))
-            .map_or(false, |record| !record.is_armed())
+            .is_some_and(|record| !record.is_armed())
     }
 
     pub fn frame_counter(&self) -> u32 {
@@ -391,7 +396,7 @@ mod tests {
             runtime.playlist(),
             &[30, 3, 17, 77, 54, 54, 54, 54, 54, 74, 28, 51, 5, 6, 34, 65, 24]
         );
-        assert_eq!((runtime.scene(), runtime.band()), (4, 2));
+        assert_eq!((runtime.scene(), runtime.band()), (4, 1));
         assert_eq!(runtime.cursor(), 0);
         assert!(runtime.record_running());
         assert!((COOLDOWN_MIN..=COOLDOWN_MIN + COOLDOWN_RANGE - 1).contains(&runtime.cooldown()));
