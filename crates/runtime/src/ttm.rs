@@ -427,6 +427,14 @@ pub trait TtmHost {
         let _ = rect;
     }
 
+    // The default blit primitive: publish the shown rect now, publish it
+    // again one flush later (after the optional background restore has
+    // cleaned the working buffer), so a moving blit erases its own trail.
+    fn default_blit(&mut self, rect: Rect, restore: bool) {
+        let _ = restore;
+        self.present_rect(rect);
+    }
+
     fn blit_frame(&mut self, frame: &Frame, x: i32, y: i32, flags: BlitFlags) -> Option<Rect> {
         let _ = (frame, x, y, flags);
         None
@@ -711,7 +719,7 @@ fn default_blit(host: &mut dyn TtmHost, state: &TtmState, x: i32, y: i32, w: i32
     if state.default_blit_suppressed || w <= 0 || h <= 0 {
         return;
     }
-    host.present_rect(Rect::new(x, y, w, h));
+    host.default_blit(Rect::new(x, y, w, h), state.display_mode > 2);
 }
 
 fn present_fill_rect(host: &mut dyn TtmHost, rect: Rect) {

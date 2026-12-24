@@ -104,10 +104,24 @@ impl TtmHost for DirectorHost<'_> {
         );
     }
 
+    fn default_blit(&mut self, rect: Rect, restore: bool) {
+        let _ = enqueue_present(self.render, rect);
+        let _ = self.render.enqueue(
+            DrawOp {
+                rect,
+                source: BufferId::Shown,
+                dest: BufferId::Compose,
+                mode: MODE_PRESENT,
+            },
+            1,
+        );
+        if restore {
+            let _ = enqueue_copy(self.render, rect, BufferId::Background, BufferId::Shown);
+        }
+    }
+
     fn blit_frame(&mut self, frame: &Frame, x: i32, y: i32, flags: BlitFlags) -> Option<Rect> {
-        scene::compose_sprite(self.render, self.framebuffer, frame, x, y, flags)
-            .ok()
-            .flatten()
+        blit_raw(self.render, BufferId::Shown, frame, x, y, flags)
     }
 
     fn blit_frame_scaled(
@@ -156,15 +170,6 @@ impl TtmHost for DirectorHost<'_> {
             }
         }
         if touched {
-            let _ = self.render.enqueue(
-                DrawOp {
-                    rect,
-                    source: BufferId::Shown,
-                    dest: BufferId::Compose,
-                    mode: MODE_PRESENT,
-                },
-                0,
-            );
             Some(rect)
         } else {
             None
@@ -1338,6 +1343,56 @@ mod tests {
         };
         visual::write_bmp("m4", "gag-jog-b", &image).unwrap();
         visual::write_ppm("m4", "gag-jog-b", &image).unwrap();
+    }
+
+    /// Steps a running gag frame-by-frame and checks the default blit's
+    /// erase protocol: a pixel the framebuffer gained two advances ago must
+    /// either be re-published as current content by now or read as
+    /// background — a sprite's vacated rect may not linger as a stale frame.
+    #[test]
+    fn running_gag_leaves_no_previous_frames_in_the_framebuffer() {
+        let (archive, mut wall, mut runtime) = boot();
+        let source = TestSource(&archive);
+        advance(&mut runtime, &source, &mut wall, 50);
+        assert!(runtime.record_running());
+        for _ in 0..10 {
+            advance(&mut runtime, &source, &mut wall, 50);
+        }
+        let mut prev = runtime.framebuffer().pixels.clone();
+        let mut prev2 = prev.clone();
+        let mut stale = vec![false; prev.len()];
+        let mut animated = false;
+        for _ in 0..40 {
+            runtime.framebuffer_mut().dirty_clear();
+            advance(&mut runtime, &source, &mut wall, 50);
+            let dirty = runtime.framebuffer().dirty.clone();
+            let fb = &runtime.framebuffer().pixels;
+            let background = runtime.render.buffers.get(BufferId::Background);
+            let mut flagged = vec![false; fb.len()];
+            for index in 0..fb.len() {
+                let x = (index % 640) as i32;
+                let y = (index / 640) as i32;
+                let republished = dirty.iter().any(|rect| {
+                    x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()
+                });
+                if stale[index] {
+                    assert!(
+                        republished || fb[index] == background[index],
+                        "pixel ({x},{y}) still shows a frame the gag drew earlier"
+                    );
+                }
+                if prev[index] != prev2[index] {
+                    animated = true;
+                    if !republished && fb[index] != background[index] {
+                        flagged[index] = true;
+                    }
+                }
+            }
+            stale = flagged;
+            prev2 = prev;
+            prev = fb.clone();
+        }
+        assert!(animated, "the gag animates while observed");
     }
 
     #[test]
