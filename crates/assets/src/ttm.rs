@@ -632,8 +632,30 @@ impl<'a> Walker<'a> {
             while pos < len && self.eligible(pos, false) {
                 pos += 1;
             }
+            // A stray writer byte can precede a page-leading bind.
+            if current.is_empty()
+                && pos + 3 < len
+                && self.t3[pos] != 0x11
+                && self.t3[pos + 1] == 0x11
+                && self.t3[pos + 2] == 0x11
+            {
+                pos += 1;
+            }
             if pos + 2 > len {
                 return Err(Error::InvalidFormat);
+            }
+            // A pace byte embedded in the bind opcode word is not data.
+            if pos + 4 < len
+                && self.t3[pos] == 0x11
+                && self.t3[pos + 1] == 0x7F
+                && self.t3[pos + 2] == 0x11
+            {
+                current.push(TtmRecord::Words {
+                    opcode: RESOURCE_FORM,
+                    payload: alloc::vec![self.t3[pos + 3], self.t3[pos + 4]],
+                });
+                pos += 5;
+                continue;
             }
             let opcode = self.word(pos);
             if opcode == TERM_EXACT || is_variant(self.t3, pos) {
@@ -724,10 +746,6 @@ impl<'a> Walker<'a> {
             return Err(Error::InvalidFormat);
         }
         Ok(pages)
-    }
-
-    fn is_marker(&self, pos: usize) -> bool {
-        pos + 2 < self.len() && self.t3[pos + 2] == 0x0F && self.t3[pos + 1] != 0x0F
     }
 
     /// Array entries: `count` u32-width pairs from the countable payload

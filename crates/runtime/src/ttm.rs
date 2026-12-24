@@ -150,6 +150,17 @@ impl TtmObject {
                         }
                     }
                 }
+                // The legacy page-leading bind form packs the sprite id in
+                // the opcode's high byte.
+                if let Some(TtmRecord::Words { opcode, .. }) = entry.records.first() {
+                    if *opcode == 0x1183 {
+                        spawns.push(SpriteRegistration {
+                            key,
+                            id: *opcode >> 8,
+                            page: index as u16,
+                        });
+                    }
+                }
                 entry
             });
             table.push(entry);
@@ -1571,6 +1582,9 @@ pub fn tick_node(
             node.pending_page = node.base_page;
             node.play_state = 4;
         }
+        if node.play_state == 3 && node.retire_deadline <= frame_counter {
+            node.play_state = 4;
+        }
         return NodeTick {
             ran: true,
             executed_page: Some(page_before),
@@ -1616,6 +1630,9 @@ pub fn tick_node(
                 }
             }
         }
+    }
+    if node.play_state == 3 && node.retire_deadline <= frame_counter {
+        node.play_state = 4;
     }
     NodeTick {
         ran: true,
@@ -1785,6 +1802,23 @@ mod tests {
         assert!(synthetic.frame(8, 0).is_none());
         assert!(synthetic.free_bitmap_slot(2));
         assert!(synthetic.frame(2, 0).is_none());
+    }
+
+    #[test]
+    fn shipped_writer_bind_quirks_still_register_sprites() {
+        let archive = archive();
+        for (name, key, expected) in [
+            ("MJJOG.TTM", 3, &[17u16][..]),
+            ("MJSAND.TTM", 1, &[13u16, 17][..]),
+            ("GJGULIVR.TTM", 2, &[4u16, 17, 68][..]),
+        ] {
+            let record = archive.get(name).unwrap();
+            let object = TtmObject::parse(key, name.as_bytes(), &record.payload).unwrap();
+            let ids: Vec<u16> = object.spawns().iter().map(|spawn| spawn.id).collect();
+            for &id in expected {
+                assert!(ids.contains(&id), "{name} spawns {id}: {ids:?}");
+            }
+        }
     }
 
     #[test]
