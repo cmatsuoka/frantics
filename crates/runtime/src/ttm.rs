@@ -1548,7 +1548,7 @@ fn a_window_stage(
 
 fn advance_page(node: &mut TtmNode, frame_counter: u32) -> bool {
     if node.interval != 0 {
-        if (frame_counter as u64) < (node.deadline as u64) {
+        if frame_counter.wrapping_sub(node.deadline) >= 0x8000_0000 {
             return false;
         }
         node.deadline = frame_counter.wrapping_add(node.interval as u32);
@@ -1883,6 +1883,21 @@ mod tests {
         assert_eq!(third.executed_page, Some(2));
         assert_eq!(host.frames.last(), Some(&(406, 214, false, false)));
         assert_eq!(host.bitmaps.len(), 3);
+    }
+
+    #[test]
+    fn advance_deadline_survives_the_frame_counter_wrap() {
+        let mut node = TtmNode::new(0, 0, 0);
+        node.interval = 10;
+        node.deadline = 5;
+        node.current_page = 0;
+
+        assert!(!advance_page(&mut node, 0xFFFF_FFF0));
+        assert_eq!(node.current_page, 0);
+
+        assert!(advance_page(&mut node, 5));
+        assert_eq!(node.current_page, 1);
+        assert_eq!(node.deadline, 15);
     }
 
     #[test]
