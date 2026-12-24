@@ -19,7 +19,7 @@ pub fn is_supported_scene(scr: &Scr) -> bool {
 
 fn normalize_name(name: &str) -> String {
     // Archive lookup uses the basename and uppercased ASCII names.
-    let base = match name.rfind(|c| c == ':' || c == '\\') {
+    let base = match name.rfind(|c| c == ':' || c == '\\' || c == '/') {
         Some(index) => &name[index + 1..],
         None => name,
     };
@@ -257,6 +257,7 @@ mod tests {
         assert_eq!(normalize_name("C:\\SCRANTIC\\foo.scr"), "FOO.SCR");
         assert_eq!(normalize_name("c:bar.pal"), "BAR.PAL");
         assert_eq!(normalize_name("dir\\sub\\Foo.Bmp"), "FOO.BMP");
+        assert_eq!(normalize_name("dir/sub/Foo.Bmp"), "FOO.BMP");
         assert_eq!(normalize_name("foo.scr"), "FOO.SCR");
         assert_eq!(normalize_name(""), "");
         assert_eq!(normalize_name("C:\\SCRANTIC\\"), "");
@@ -279,6 +280,26 @@ mod tests {
             cache.bitmap(&source, "C:\\SCRANTIC\\foo.bmp").unwrap() as *const BitmapSet;
         let alias_bitmap_ptr = cache.bitmap(&source, "FOO.BMP").unwrap() as *const BitmapSet;
         assert_eq!(bitmap_ptr, alias_bitmap_ptr);
+        assert_eq!(source.loads.get(), 3);
+    }
+
+    #[test]
+    fn forward_slash_paths_share_cache_entries() {
+        let source = CountingSource::new(alloc::vec![
+            ("FOO.PAL", palette_bytes()),
+            ("FOO.SCR", scene_bytes(SCENE_WIDTH, SCENE_HEIGHT)),
+            ("FOO.BMP", bitmap_bytes()),
+        ]);
+        let mut cache = ResourceCache::new();
+        let palette = cache.palette(&source, "dir/foo.pal").unwrap();
+        assert_eq!(cache.palette(&source, "dir\\foo.pal").unwrap(), palette);
+        let slash_scene_ptr = cache.scene(&source, "dir/foo.scr").unwrap() as *const Scr;
+        let backslash_scene_ptr = cache.scene(&source, "dir\\foo.scr").unwrap() as *const Scr;
+        assert_eq!(slash_scene_ptr, backslash_scene_ptr);
+        let slash_bitmap_ptr = cache.bitmap(&source, "dir/foo.bmp").unwrap() as *const BitmapSet;
+        let backslash_bitmap_ptr =
+            cache.bitmap(&source, "dir\\foo.bmp").unwrap() as *const BitmapSet;
+        assert_eq!(slash_bitmap_ptr, backslash_bitmap_ptr);
         assert_eq!(source.loads.get(), 3);
     }
 }
