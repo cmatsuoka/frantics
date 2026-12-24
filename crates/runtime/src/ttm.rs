@@ -740,6 +740,47 @@ fn default_blit(host: &mut dyn TtmHost, state: &TtmState, x: i32, y: i32, w: i32
     host.default_blit(Rect::new(x, y, w, h), state.display_mode > 2);
 }
 
+fn draw_rect(object: &TtmObject, draw: &SpriteDraw) -> Option<Rect> {
+    if draw.scaled {
+        Some(Rect::new(draw.x, draw.y, draw.w, draw.h))
+    } else {
+        object.frame_entry(draw.slot, draw.frame).map(|entry| {
+            Rect::new(
+                draw.x,
+                draw.y,
+                entry.frame.width as i32,
+                entry.frame.height as i32 + 2,
+            )
+        })
+    }
+}
+
+fn replay_draws(
+    host: &mut dyn TtmHost,
+    state: &TtmState,
+    object: &TtmObject,
+    draws: &[SpriteDraw],
+) {
+    for draw in draws {
+        if let Some(entry) = object.frame_entry(draw.slot, draw.frame) {
+            if draw.scaled {
+                host.blit_frame_scaled(entry.frame, draw.x, draw.y, draw.w, draw.h, draw.flags);
+                default_blit(host, state, draw.x, draw.y, draw.w, draw.h);
+            } else {
+                host.blit_frame(entry.frame, draw.x, draw.y, draw.flags);
+                default_blit(
+                    host,
+                    state,
+                    draw.x,
+                    draw.y,
+                    entry.frame.width as i32,
+                    entry.frame.height as i32 + 2,
+                );
+            }
+        }
+    }
+}
+
 fn present_fill_rect(host: &mut dyn TtmHost, rect: Rect) {
     if !rect.is_empty() {
         host.present_rect(rect);
@@ -1668,28 +1709,45 @@ pub fn tick_node(
             current_page: node.current_page,
         };
     }
+    let replay_held = state.display_mode > 2 && !state.default_blit_suppressed;
     if !state.drawn_draws.is_empty() {
-        node.held_draws = core::mem::take(&mut state.drawn_draws);
-        object.held_draws = node.held_draws.clone();
-    } else if state.display_mode > 2 && !state.default_blit_suppressed {
-        for draw in &node.held_draws {
-            if let Some(entry) = object.frame_entry(draw.slot, draw.frame) {
-                if draw.scaled {
-                    host.blit_frame_scaled(entry.frame, draw.x, draw.y, draw.w, draw.h, draw.flags);
-                    default_blit(host, state, draw.x, draw.y, draw.w, draw.h);
-                } else {
-                    host.blit_frame(entry.frame, draw.x, draw.y, draw.flags);
-                    default_blit(
-                        host,
-                        state,
-                        draw.x,
-                        draw.y,
-                        entry.frame.width as i32,
-                        entry.frame.height as i32 + 2,
-                    );
+        let drawn = core::mem::take(&mut state.drawn_draws);
+        let previous = core::mem::take(&mut node.held_draws);
+        let kept: Vec<SpriteDraw> = previous
+            .into_iter()
+            .filter(|old| match draw_rect(object, old) {
+                Some(rect) => {
+                    let area = rect.w.saturating_mul(rect.h);
+                    if area <= 0 {
+                        return false;
+                    }
+                    let same_slot: Vec<Rect> = drawn
+                        .iter()
+                        .filter(|new| new.slot == old.slot)
+                        .filter_map(|new| draw_rect(object, new))
+                        .collect();
+                    if same_slot.is_empty() {
+                        return true;
+                    }
+                    let covered: i32 = same_slot
+                        .iter()
+                        .filter_map(|r| rect.intersect(r))
+                        .map(|i| i.w.saturating_mul(i.h))
+                        .sum();
+                    covered > 0 && covered.saturating_mul(2) < area
                 }
-            }
+                None => false,
+            })
+            .collect();
+        if replay_held {
+            replay_draws(host, state, object, &kept);
         }
+        let mut merged = drawn;
+        merged.extend(kept);
+        node.held_draws = merged;
+        object.held_draws = node.held_draws.clone();
+    } else if replay_held {
+        replay_draws(host, state, object, &node.held_draws);
     }
     node.idle_latch = true;
     node.last_armed = node.current_page;
