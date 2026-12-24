@@ -62,12 +62,6 @@ fn spawn_entry(record: &TtmRecord) -> Option<SpawnEntry> {
     let TtmRecord::Words { opcode, payload } = record else {
         return None;
     };
-    if *opcode == 0x1183 {
-        return Some(SpawnEntry {
-            class: *opcode,
-            id: *opcode >> 8,
-        });
-    }
     if *opcode != OP_RESOURCE_1101 && *opcode != OP_RESOURCE_1111 {
         return None;
     }
@@ -2165,7 +2159,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_page_leading_bind_is_a_lookup_entry() {
+    fn legacy_page_leading_bind_registers_a_spawn_but_not_a_lookup() {
         let pages = vec![
             Some(page(vec![record_words(0x1183, &[0x000c, 0x0000, 0x0000])])),
             Some(page(vec![record_words(0x1201, &[0x0011])])),
@@ -2173,7 +2167,7 @@ mod tests {
         let object = TtmObject::from_pages(1, b"LEGACY.TTM", 2, pages);
         assert_eq!(object.spawns().len(), 1);
         assert_eq!(object.spawns()[0].id, 0x11);
-        assert_eq!(object.lookup(0x11), 0);
+        assert_eq!(object.lookup(0x11), -1);
     }
 
     #[test]
