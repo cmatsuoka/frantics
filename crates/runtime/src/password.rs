@@ -49,6 +49,7 @@ pub enum ExitAction {
 pub struct ExitGuard {
     stored: Vec<u8>,
     drag_origin: Option<(i32, i32)>,
+    drag_exit: bool,
     gate_active: bool,
 }
 
@@ -57,8 +58,23 @@ impl ExitGuard {
         Self {
             stored,
             drag_origin: None,
+            // A screensaver-style drag gesture has no meaning in a browser
+            // page, so the web build starts with it disabled; other hosts
+            // can enable it again.
+            drag_exit: !cfg!(target_arch = "wasm32"),
             gate_active: false,
         }
+    }
+
+    pub fn set_drag_exit(&mut self, enabled: bool) {
+        self.drag_exit = enabled;
+        if !enabled {
+            self.drag_origin = None;
+        }
+    }
+
+    pub fn drag_exit_enabled(&self) -> bool {
+        self.drag_exit
     }
 
     pub fn set_password(&mut self, stored: Vec<u8>) {
@@ -79,7 +95,7 @@ impl ExitGuard {
                 self.run_gate()
             }
             InputEvent::MouseMove { x, y, .. } => {
-                if self.gate_active {
+                if !self.drag_exit || self.gate_active {
                     return ExitAction::Ignore;
                 }
                 let Some(origin) = self.drag_origin else {
@@ -196,6 +212,19 @@ mod tests {
         assert!(!guard.resolve_gate(Some(b"wrong")));
         assert!(!guard.gate_active());
         assert_eq!(guard.handle_input(&InputEvent::MouseMove { x: 20, y: 20, mask: 0 }), ExitAction::Ignore);
+    }
+
+    #[test]
+    fn drag_exit_can_be_switched_off_by_the_host() {
+        let mut guard = ExitGuard::new(encode(b"secret"));
+        assert_eq!(guard.drag_exit_enabled(), !cfg!(target_arch = "wasm32"));
+        guard.set_drag_exit(false);
+        assert_eq!(guard.handle_input(&InputEvent::MouseMove { x: 0, y: 0, mask: 0 }), ExitAction::Ignore);
+        assert_eq!(guard.handle_input(&InputEvent::MouseMove { x: 40, y: 40, mask: 0 }), ExitAction::Ignore);
+        assert!(!guard.gate_active());
+        guard.set_drag_exit(true);
+        assert_eq!(guard.handle_input(&InputEvent::MouseMove { x: 100, y: 100, mask: 0 }), ExitAction::Ignore);
+        assert_eq!(guard.handle_input(&InputEvent::MouseMove { x: 104, y: 100, mask: 0 }), ExitAction::Prompt);
     }
 
     #[test]
