@@ -44,6 +44,9 @@ impl SoundQueue {
     pub fn set_loaded(&mut self, id: u8, loaded: bool) {
         if (WAVE_ID_MIN..=WAVE_ID_MAX).contains(&id) {
             self.loaded[id as usize] = loaded;
+            if !loaded {
+                self.events.retain(|event| event.id != id);
+            }
         }
     }
 
@@ -105,6 +108,79 @@ mod tests {
         assert_eq!(queue.pop(), Some(25));
         assert_eq!(queue.pop(), Some(3));
         queue.set_enabled(false);
+        assert_eq!(queue.pending(), 0);
+        assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn default_is_enabled_and_idle() {
+        let mut queue = SoundQueue::default();
+        assert!(queue.enabled());
+        assert!(!queue.is_loaded(1));
+        assert_eq!(queue.pending(), 0);
+        assert_eq!(queue.pop(), None);
+        assert!(!queue.play(1));
+    }
+
+    #[test]
+    fn enabled_flag_roundtrips_through_new_and_set_enabled() {
+        let mut queue = SoundQueue::new(false);
+        assert!(!queue.enabled());
+        queue.set_enabled(true);
+        assert!(queue.enabled());
+    }
+
+    #[test]
+    fn clear_drops_pending_events() {
+        let mut queue = SoundQueue::new(true);
+        for id in [1, 2, 3] {
+            queue.set_loaded(id, true);
+            assert!(queue.play(id));
+        }
+        assert_eq!(queue.pending(), 3);
+        queue.clear();
+        assert_eq!(queue.pending(), 0);
+        assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn out_of_range_set_loaded_is_ignored() {
+        let mut queue = SoundQueue::new(true);
+        queue.set_loaded(0, true);
+        queue.set_loaded(WAVE_ID_MAX + 1, true);
+        assert!(!queue.is_loaded(0));
+        assert!(!queue.is_loaded(WAVE_ID_MAX + 1));
+        assert!(!queue.play(0));
+        assert!(!queue.play(WAVE_ID_MAX + 1));
+    }
+
+    #[test]
+    fn unloading_a_slot_blocks_playback() {
+        let mut queue = SoundQueue::new(true);
+        queue.set_loaded(7, true);
+        assert!(queue.is_loaded(7));
+        assert!(queue.play(7));
+        queue.set_loaded(7, false);
+        assert!(!queue.is_loaded(7));
+        assert!(!queue.play(7));
+    }
+
+    #[test]
+    fn unloading_purges_queued_events_for_that_id() {
+        let mut queue = SoundQueue::new(true);
+        for id in [25, 3] {
+            queue.set_loaded(id, true);
+            assert!(queue.play(id));
+        }
+        assert_eq!(queue.pending(), 2);
+        queue.set_loaded(25, false);
+        assert_eq!(queue.pending(), 1);
+        assert_eq!(queue.pop(), Some(3));
+        assert_eq!(queue.pop(), None);
+
+        queue.set_loaded(25, true);
+        assert!(queue.play(25));
+        queue.set_loaded(25, false);
         assert_eq!(queue.pending(), 0);
         assert_eq!(queue.pop(), None);
     }
