@@ -59,6 +59,9 @@ impl GagSprite {
         node.pen_bg = 0;
         node.motion_word = 0;
         node.clip = Default::default();
+        node.held_draws.clear();
+        node.seed_draws.clear();
+        node.seed_versions = Default::default();
         self.loop_counter = 0;
     }
 }
@@ -1443,6 +1446,30 @@ mod tests {
         assert_eq!(slot.order, vec![1, 0]);
         run_items(&mut slot, vec![item(0x4010, &[1, 1])], 10);
         assert_eq!(slot.order, vec![0, 1]);
+    }
+
+    #[test]
+    fn reset_clears_remembered_and_inherited_poses() {
+        let mut sprite = GagSprite::new(1, 2, 0);
+        let draw = crate::ttm::SpriteDraw {
+            slot: 3,
+            frame: 0,
+            x: 1,
+            y: 2,
+            scaled: false,
+            w: 0,
+            h: 0,
+            flags: BlitFlags::default(),
+        };
+        sprite.node.held_draws.push(draw);
+        sprite.node.seed_draws.push(draw);
+        sprite.node.seed_versions[3] = 7;
+        sprite.node.play_state = 1;
+        sprite.reset();
+        assert!(sprite.node.held_draws.is_empty());
+        assert!(sprite.node.seed_draws.is_empty());
+        assert_eq!(sprite.node.seed_versions, [0; crate::ttm::FRAME_SLOTS]);
+        assert_eq!(sprite.node.play_state, 0);
     }
 
     #[test]
