@@ -887,7 +887,10 @@ impl AdsEngine {
                 sprite.node.pending_page = sprite.node.base_page;
                 sprite.node.play_state = 4;
             }
-            if sprite_type == 3 && sprite.node.retire_deadline <= frame_counter {
+            if sprite_type == 3
+                && sprite.node.retire_deadline != 0
+                && sprite.node.retire_deadline <= frame_counter
+            {
                 sprite.node.play_state = 4;
             }
             if tick.finished {
@@ -1419,6 +1422,30 @@ mod tests {
         assert_eq!(slot.order, vec![1, 0]);
         run_items(&mut slot, vec![item(0x4010, &[1, 1])], 10);
         assert_eq!(slot.order, vec![0, 1]);
+    }
+
+    #[test]
+    fn gag_tick_retires_state_three_sprites_only_on_a_live_deadline() {
+        let mut engine = AdsEngine::new();
+        let mut slot = synthetic_slot();
+        // Type-5 sprites without an object skip the missing-object retirement,
+        // so the retire-deadline check is the only one that can fire.
+        slot.sprites.push(GagSprite::new(1, 3, 0));
+        slot.sprites.push(GagSprite::new(1, 4, 0));
+        slot.order.push(2);
+        slot.order.push(3);
+        for sprite in &mut slot.sprites[2..] {
+            sprite.node.node_type = 5;
+            sprite.node.play_state = 3;
+        }
+        slot.sprites[3].node.retire_deadline = 2;
+        engine.slots[0] = Some(slot);
+        engine.active_slot = Some(0);
+        let mut rng = Rng::new();
+        let mut host = NullHost;
+        engine.tick(&mut host, &mut rng, 5);
+        assert_eq!(engine.sprites()[2].node.play_state, 3);
+        assert_eq!(engine.sprites()[3].node.play_state, 4);
     }
 
     #[test]

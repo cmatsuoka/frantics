@@ -1582,7 +1582,10 @@ pub fn tick_node(
             node.pending_page = node.base_page;
             node.play_state = 4;
         }
-        if node.play_state == 3 && node.retire_deadline <= frame_counter {
+        if node.play_state == 3
+            && node.retire_deadline != 0
+            && node.retire_deadline <= frame_counter
+        {
             node.play_state = 4;
         }
         return NodeTick {
@@ -1631,7 +1634,7 @@ pub fn tick_node(
             }
         }
     }
-    if node.play_state == 3 && node.retire_deadline <= frame_counter {
+    if node.play_state == 3 && node.retire_deadline != 0 && node.retire_deadline <= frame_counter {
         node.play_state = 4;
     }
     NodeTick {
@@ -1976,6 +1979,43 @@ mod tests {
         assert_eq!(node.current_page, 0);
         assert_eq!(node.play_state, 4);
         assert_eq!(node.interval, 0);
+    }
+
+    #[test]
+    fn state_three_nodes_retire_only_on_a_live_deadline() {
+        let pages = vec![Some(page(vec![]))];
+        let mut object = TtmObject::from_pages(1, b"R.TTM", 1, pages);
+        let mut state = TtmState::new();
+        let mut host = TraceHost::default();
+        let mut rng = Rng::new();
+
+        // A zero retire deadline is the "no live deadline" sentinel: the node
+        // keeps state 3 and follows the default advance path instead.
+        let mut node = TtmNode::new(1, 1, 0);
+        node.play_state = 3;
+        let tick = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 9);
+        assert!(tick.ran && tick.finished && tick.advanced);
+        assert_eq!(node.current_page, 1);
+        assert_eq!(node.play_state, 3);
+
+        let mut node = TtmNode::new(1, 1, 0);
+        node.play_state = 3;
+        node.retire_deadline = 5;
+        let tick = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 5);
+        assert!(tick.finished);
+        assert_eq!(node.play_state, 4);
+
+        // Type-5 nodes whose page never resolves reach the same sentinel rule.
+        let mut node = TtmNode::with_state(1, 1, 9, 3, 5);
+        let tick = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 9);
+        assert!(tick.ran && !tick.finished);
+        assert_eq!(node.play_state, 3);
+
+        let mut node = TtmNode::with_state(1, 1, 9, 3, 5);
+        node.retire_deadline = 5;
+        let tick = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 9);
+        assert!(tick.ran && !tick.finished);
+        assert_eq!(node.play_state, 4);
     }
 
     #[test]
