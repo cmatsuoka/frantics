@@ -31,6 +31,11 @@ pub trait Clock {
 
 pub trait AssetSource {
     fn load(&self, name: &str) -> Option<&[u8]>;
+
+    fn wave(&self, id: u8) -> Option<&[u8]> {
+        let _ = id;
+        None
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

@@ -1,5 +1,8 @@
-use antics_assets::bmp::BitmapSet;
+use alloc::vec::Vec;
 
+use antics_assets::bmp::{BitmapSet, Frame};
+
+use crate::ads::GagRegistry;
 use crate::ambient::{
     blit_raw, enqueue_copy, enqueue_present, Ambient, AmbientTables, SceneBuildOutcome,
     SceneLayout, SceneModes,
@@ -17,6 +20,7 @@ use crate::settings::Settings;
 use crate::sound::SoundQueue;
 use crate::tables::Tables;
 use crate::time::{self, ActorSink, Master, MASTER_PERIOD_MS, TIMER_PERIOD_MS};
+use crate::ttm::{Layer, TtmHost};
 
 const MASTER_SLOT: usize = 0;
 const DIRECTOR_SLOT: usize = 1;
@@ -34,12 +38,351 @@ pub struct Runtime {
     master: Master,
     clock: time::Clock,
     sounds: SoundQueue,
+    gag_registry: GagRegistry,
+    cache: resource::ResourceCache,
     wipe_objects: Option<BitmapSet>,
     ran_playlist: bool,
     rebuilds: u32,
     steps: u32,
     #[cfg(test)]
     wipe_draws: u32,
+}
+
+struct DirectorHost<'a> {
+    source: &'a dyn AssetSource,
+    render: &'a mut Render,
+    framebuffer: &'a mut Framebuffer,
+    cache: &'a mut resource::ResourceCache,
+    sounds: &'a mut SoundQueue,
+}
+
+impl TtmHost for DirectorHost<'_> {
+    fn load_backdrop(&mut self, name: &[u8]) -> bool {
+        let Ok(name) = core::str::from_utf8(name) else {
+            return false;
+        };
+        let scr = match self.cache.scene(self.source, name) {
+            Ok(scr) => scr,
+            Err(_) => return false,
+        };
+        scene::compose_backdrop(self.render, self.framebuffer, scr).is_ok()
+    }
+
+    fn load_bitmap(&mut self, name: &[u8]) -> Option<BitmapSet> {
+        let Ok(name) = core::str::from_utf8(name) else {
+            return None;
+        };
+        resource::load_bitmap(self.source, name).ok()
+    }
+
+    fn load_palette(&mut self, name: &[u8]) -> Option<palette::Palette> {
+        let Ok(name) = core::str::from_utf8(name) else {
+            return None;
+        };
+        resource::load_palette(self.source, name).ok()
+    }
+
+    fn publish_palette(&mut self, palette: palette::Palette) {
+        self.framebuffer.palette = palette;
+    }
+
+    fn play_sound(&mut self, id: u16) {
+        if id <= u8::MAX as u16 {
+            self.sounds.play(id as u8);
+        }
+    }
+
+    fn present_rect(&mut self, rect: Rect) {
+        let _ = self.render.enqueue(
+            DrawOp {
+                rect,
+                source: BufferId::Shown,
+                dest: BufferId::Compose,
+                mode: MODE_PRESENT,
+            },
+            0,
+        );
+    }
+
+    fn blit_frame(&mut self, frame: &Frame, x: i32, y: i32, flags: BlitFlags) -> Option<Rect> {
+        scene::compose_sprite(self.render, self.framebuffer, frame, x, y, flags)
+            .ok()
+            .flatten()
+    }
+
+    fn blit_frame_scaled(
+        &mut self,
+        frame: &Frame,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        flags: BlitFlags,
+    ) -> Option<Rect> {
+        let fw = i32::from(frame.width);
+        let fh = i32::from(frame.height);
+        if fw <= 0 || fh <= 0 || w <= 0 || h <= 0 {
+            return None;
+        }
+        if frame.pixels.len() != usize::from(frame.width) * usize::from(frame.height) {
+            return None;
+        }
+        let width = self.render.buffers.width;
+        let height = self.render.buffers.height;
+        let clip = self.render.clip;
+        let rect = clip.clamp(Rect::new(x, y, w, h), width, height)?;
+        let mut touched = false;
+        for py in rect.y..rect.bottom() {
+            let ly = py - y;
+            let sy = (ly as i64 * fh as i64 / h as i64) as i32;
+            let sy = if flags.mirror_y { fh - 1 - sy } else { sy };
+            if sy < 0 || sy >= fh {
+                continue;
+            }
+            for px in rect.x..rect.right() {
+                let lx = px - x;
+                let sx = (lx as i64 * fw as i64 / w as i64) as i32;
+                let sx = if flags.mirror_x { fw - 1 - sx } else { sx };
+                if sx < 0 || sx >= fw {
+                    continue;
+                }
+                let color = frame.pixels[(sy * fw + sx) as usize] & 0x0F;
+                if color == 0 {
+                    continue;
+                }
+                let index = py as usize * width as usize + px as usize;
+                self.render.buffers.get_mut(BufferId::Shown)[index] = color;
+                touched = true;
+            }
+        }
+        if touched {
+            let _ = self.render.enqueue(
+                DrawOp {
+                    rect,
+                    source: BufferId::Shown,
+                    dest: BufferId::Compose,
+                    mode: MODE_PRESENT,
+                },
+                0,
+            );
+            Some(rect)
+        } else {
+            None
+        }
+    }
+
+    fn draw_pixel(&mut self, x: i32, y: i32, color: u8) {
+        if let Some(rect) = self.paint_pixels([(x, y)], color) {
+            self.present_shape(rect);
+        }
+    }
+
+    fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u8) {
+        let mut points = Vec::new();
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let (mut x, mut y) = (x0, y0);
+        loop {
+            points.push((x, y));
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+        if !points.is_empty() {
+            if let Some(rect) = self.paint_pixels(points, color) {
+                self.present_shape(rect);
+            }
+        }
+    }
+
+    fn draw_rect(&mut self, rect: Rect, color: u8, filled: bool, fill_color: u8) {
+        let width = self.render.buffers.width;
+        let height = self.render.buffers.height;
+        let clip = self.render.clip;
+        let mut touched: Option<Rect> = None;
+        let mut paint = |rect: Rect, color: u8| {
+            if let Some(part) = render::fill_rect(
+                self.render.buffers.get_mut(BufferId::Shown),
+                width,
+                height,
+                &clip,
+                rect,
+                color,
+            ) {
+                touched = Some(match touched {
+                    Some(prev) => Rect::new(
+                        prev.x.min(part.x),
+                        prev.y.min(part.y),
+                        prev.right().max(part.right()) - prev.x.min(part.x),
+                        prev.bottom().max(part.bottom()) - prev.y.min(part.y),
+                    ),
+                    None => part,
+                });
+            }
+        };
+        if filled {
+            paint(rect, fill_color);
+        } else {
+            let one = 1;
+            paint(Rect::new(rect.x, rect.y, rect.w, one), color);
+            paint(Rect::new(rect.x, rect.bottom() - one, rect.w, one), color);
+            paint(Rect::new(rect.x, rect.y, one, rect.h), color);
+            paint(Rect::new(rect.right() - one, rect.y, one, rect.h), color);
+        }
+        if let Some(rect) = touched {
+            self.present_shape(rect);
+        }
+    }
+
+    fn draw_ellipse(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        radius: i32,
+        color: u8,
+        filled: bool,
+        fill_color: u8,
+    ) {
+        if radius < 0 {
+            return;
+        }
+        let mut points = Vec::new();
+        let mut y = -radius;
+        let mut x = 0;
+        let mut err = 2 - 2 * radius;
+        while x <= 0 {
+            if filled {
+                for px in -x..=x {
+                    points.push((cx + px, cy + y));
+                    points.push((cx + px, cy - y));
+                }
+            } else {
+                points.push((cx - x, cy + y));
+                points.push((cx + x, cy + y));
+                points.push((cx - x, cy - y));
+                points.push((cx + x, cy - y));
+            }
+            let e2 = err;
+            if e2 <= y {
+                y += 1;
+                err += y * 2 + 1;
+            }
+            if e2 >= x || err > y {
+                x += 1;
+                err += x * 2 + 1;
+            }
+        }
+        if !points.is_empty() {
+            if let Some(rect) = self.paint_pixels(points, if filled { fill_color } else { color }) {
+                self.present_shape(rect);
+            }
+        }
+    }
+
+    fn copy_layers(&mut self, rect: Rect, source: Layer, dest: Layer) {
+        let source = match source {
+            Layer::Compose => BufferId::Compose,
+            Layer::Shown => BufferId::Shown,
+            Layer::Background => BufferId::Background,
+        };
+        let dest = match dest {
+            Layer::Compose => BufferId::Compose,
+            Layer::Shown => BufferId::Shown,
+            Layer::Background => BufferId::Background,
+        };
+        self.render.buffers.copy(source, dest, rect);
+    }
+
+    fn refresh_full(&mut self) {
+        self.present_rect(Rect::new(0, 0, framebuffer::CANVAS_WIDTH as i32, framebuffer::CANVAS_HEIGHT as i32));
+    }
+
+    fn set_clip(&mut self, left: i32, top: i32, right: i32, bottom: i32) {
+        self.render.clip.set_corners(left, top, right, bottom);
+    }
+
+    fn capture_region(&mut self, rect: Rect) -> Option<Vec<u8>> {
+        let width = i32::from(self.framebuffer.width);
+        let height = i32::from(self.framebuffer.height);
+        let clipped = rect.intersect(&Rect::new(0, 0, width, height))?;
+        let mut pixels = Vec::with_capacity((clipped.w * clipped.h) as usize);
+        for y in clipped.y..clipped.bottom() {
+            let start = y as usize * width as usize + clipped.x as usize;
+            pixels.extend_from_slice(&self.framebuffer.pixels[start..start + clipped.w as usize]);
+        }
+        Some(pixels)
+    }
+
+    fn restore_region(&mut self, rect: Rect, pixels: &[u8]) {
+        let width = i32::from(self.framebuffer.width);
+        let height = i32::from(self.framebuffer.height);
+        let Some(clipped) = rect.intersect(&Rect::new(0, 0, width, height)) else {
+            return;
+        };
+        if pixels.len() < (clipped.w * clipped.h) as usize {
+            return;
+        }
+        for y in 0..clipped.h {
+            let dst = (clipped.y + y) as usize * width as usize + clipped.x as usize;
+            let src = y as usize * clipped.w as usize;
+            self.framebuffer.pixels[dst..dst + clipped.w as usize]
+                .copy_from_slice(&pixels[src..src + clipped.w as usize]);
+        }
+        self.framebuffer.mark_dirty(clipped);
+    }
+}
+
+impl<'a> DirectorHost<'a> {
+    fn paint_pixels(&mut self, points: impl IntoIterator<Item = (i32, i32)>, color: u8) -> Option<Rect> {
+        let width = self.render.buffers.width;
+        let height = self.render.buffers.height;
+        let clip = self.render.clip;
+        let mut touched: Option<(i32, i32, i32, i32)> = None;
+        let color = color & 0x0F;
+        let surface = self.render.buffers.get_mut(BufferId::Shown);
+        for (x, y) in points {
+            let point = Rect::new(x, y, 1, 1);
+            let Some(clipped) = clip.clamp(point, width, height) else {
+                continue;
+            };
+            if clipped.w == 0 || clipped.h == 0 {
+                continue;
+            }
+            let index = clipped.y as usize * width as usize + clipped.x as usize;
+            surface[index] = color;
+            touched = Some(match touched {
+                Some((x0, y0, x1, y1)) => {
+                    (x0.min(clipped.x), y0.min(clipped.y), x1.max(clipped.x), y1.max(clipped.y))
+                }
+                None => (clipped.x, clipped.y, clipped.x, clipped.y),
+            });
+        }
+        touched.map(|(x0, y0, x1, y1)| Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1))
+    }
+
+    fn present_shape(&mut self, rect: Rect) {
+        let _ = self.render.enqueue(
+            DrawOp {
+                rect,
+                source: BufferId::Shown,
+                dest: BufferId::Compose,
+                mode: MODE_PRESENT,
+            },
+            0,
+        );
+    }
 }
 
 struct Driver<'a> {
@@ -62,6 +405,7 @@ impl Runtime {
         let tables = Tables::with_blob(None)?;
         let scheduler = Scheduler::new(&tables)?;
         let ambient = Ambient::new(AmbientTables::from_tables(&tables)?);
+        let gag_registry = GagRegistry::from_tables(&tables)?;
         let sounds = SoundQueue::new(settings.sounds);
         Ok(Self {
             settings,
@@ -75,6 +419,8 @@ impl Runtime {
             master: Master::default(),
             clock: time::Clock::new(0),
             sounds,
+            gag_registry,
+            cache: resource::ResourceCache::new(),
             wipe_objects: None,
             ran_playlist: false,
             rebuilds: 0,
@@ -88,6 +434,13 @@ impl Runtime {
     /// and actor registration, the sprite-table preload (the scene build's
     /// first call preloads only), and the wipe object table load.
     pub fn init(&mut self, source: &dyn AssetSource, wall: &dyn host::Clock) -> Result<(), Error> {
+        if self.settings.sounds {
+            for id in 1..=25u8 {
+                if source.wave(id).is_some() {
+                    self.sounds.set_loaded(id, true);
+                }
+            }
+        }
         self.framebuffer.palette = resource::load_palette(source, "JOHNCAST.PAL")?;
         let intro = resource::load_scene(source, "INTRO.SCR")?;
         scene::compose_backdrop(&mut self.render, &mut self.framebuffer, &intro)?;
@@ -171,33 +524,34 @@ impl Runtime {
                 // record waits at its gate and only the transition animator
                 // advances the scene/band toward the request.
                 let satisfied = self.scheduler.request(record.gate_scene, record.gate_band);
-                if satisfied {
-                    self.scheduler.set_running(index, true);
-                    if bare {
-                        let wait = self
-                            .scheduler
-                            .rng_mut()
-                            .next_below(COOLDOWN_RANGE)
-                            .unwrap_or(0);
-                        self.master.cooldown = COOLDOWN_MIN + wait;
-                        self.scheduler.reset_wipe();
-                    } else {
-                        // Gags defer their ADS execution; a fixed cooldown
-                        // stands in for the not-yet-implemented done test
-                        // without drawing shared RNG or touching wipe state.
-                        self.master.cooldown = COOLDOWN_MIN;
-                    }
-                }
-                if !satisfied || bare {
+                if !satisfied {
                     animator_sprite = self.scheduler.tick_wipe(&mut self.master);
+                    break;
                 }
-                break;
+                self.scheduler.set_running(index, true);
+                if bare {
+                    let wait = self
+                        .scheduler
+                        .rng_mut()
+                        .next_below(COOLDOWN_RANGE)
+                        .unwrap_or(0);
+                    self.master.cooldown = COOLDOWN_MIN + wait;
+                    self.scheduler.reset_wipe();
+                    animator_sprite = self.scheduler.tick_wipe(&mut self.master);
+                    break;
+                }
+                self.gag_activate(source, record);
             }
             if bare {
                 animator_sprite = self.scheduler.tick_wipe(&mut self.master);
-            }
-            if self.master.cooldown != 0 {
-                break;
+                if self.master.cooldown != 0 {
+                    break;
+                }
+            } else {
+                self.gag_tick(source);
+                if self.gag_done(record) {
+                    break;
+                }
             }
             let (scene, band) = if record.type_id == BARE_SCENE_CHANGE {
                 (record.commit_scene, record.commit_band)
@@ -233,11 +587,82 @@ impl Runtime {
         Ok(())
     }
 
+    fn gag_activate(&mut self, source: &dyn AssetSource, record: Recipe) -> bool {
+        let (panorama_x, panorama_y) = if record.flags & 0x400 != 0 {
+            if self.ambient.modes.scene_mode == crate::ambient::SceneMode::Indoor {
+                (0, 0)
+            } else {
+                (
+                    self.ambient.panorama_origin.0.wrapping_add(0x110),
+                    self.ambient.panorama_origin.1,
+                )
+            }
+        } else {
+            self.ambient.panorama_origin
+        };
+        self.ambient.panorama_origin = (panorama_x, panorama_y);
+        let Some(handle) = self.gag_registry.resolve(record.type_id, source) else {
+            return false;
+        };
+        let engine = self.gag_registry.engine_mut();
+        if !engine.select(handle) {
+            return false;
+        }
+        engine.arm(u16::from(record.sub_id));
+        engine.set_panorama_origin(panorama_x as u16, panorama_y as u16);
+        true
+    }
+
+    fn gag_tick(&mut self, source: &dyn AssetSource) -> bool {
+        let Runtime {
+            scheduler,
+            gag_registry,
+            render,
+            framebuffer,
+            cache,
+            sounds,
+            master,
+            ..
+        } = self;
+        let frame_counter = master.frame_counter;
+        let rng = scheduler.rng_mut();
+        let mut host = DirectorHost {
+            source,
+            render,
+            framebuffer,
+            cache,
+            sounds,
+        };
+        gag_registry
+            .engine_mut()
+            .tick(&mut host, rng, frame_counter)
+    }
+
+    fn gag_done(&self, record: Recipe) -> bool {
+        if self.gag_registry.active_handle().is_none() {
+            return false;
+        }
+        self.gag_registry
+            .engine()
+            .done(u16::from(record.sub_id))
+    }
+
     fn rebuild_show(
         &mut self,
         source: &dyn AssetSource,
         wall: &dyn host::Clock,
     ) -> Result<(), Error> {
+        let types: Vec<u8> = self
+            .scheduler
+            .playlist()
+            .iter()
+            .filter_map(|&index| self.scheduler.recipe(index))
+            .map(|record| record.type_id)
+            .filter(|&type_id| type_id != BARE_SCENE_CHANGE)
+            .collect();
+        for type_id in types {
+            self.gag_registry.dispose_type(u16::from(type_id));
+        }
         self.ambient.apply_gag_flags(MASK_ALL, MASK_ALL);
         let info = self.scheduler.rebuild(
             &mut self.settings,
@@ -344,6 +769,10 @@ impl Runtime {
 
     pub fn sounds(&self) -> &SoundQueue {
         &self.sounds
+    }
+
+    pub fn sounds_mut(&mut self) -> &mut SoundQueue {
+        &mut self.sounds
     }
 
     pub fn playlist(&self) -> &[usize] {
@@ -517,7 +946,7 @@ mod tests {
         assert_eq!((runtime.scene(), runtime.band()), (4, 2));
         assert_eq!(runtime.cursor(), 0);
         assert!(runtime.record_running());
-        assert!((COOLDOWN_MIN..=COOLDOWN_MIN + COOLDOWN_RANGE - 1).contains(&runtime.cooldown()));
+        assert_eq!(runtime.cooldown(), 0);
         assert!(runtime.framebuffer().dirty.len() >= 1);
     }
 
@@ -548,7 +977,7 @@ mod tests {
         let mut prev_cursor = runtime.cursor();
         let mut completed = 0;
         let mut ticks = 0;
-        while runtime.cursor() < 5 && ticks < 2_000 {
+        while runtime.cursor() < 5 && ticks < 5_000 {
             let index = playlist[prev_cursor];
             let record = runtime.record(index).unwrap();
             advance(&mut runtime, &source, &mut wall, 50);
@@ -621,7 +1050,7 @@ mod tests {
         // Activation leaves the folded modes alone.
         assert_eq!(runtime.scene_modes().layout_variant, Some(0));
         assert_eq!(runtime.scene_modes().placement_mask, 2);
-        assert!((COOLDOWN_MIN..=COOLDOWN_MIN + COOLDOWN_RANGE - 1).contains(&runtime.cooldown()));
+        assert_eq!(runtime.cooldown(), 0);
     }
 
     fn dump(runtime: &Runtime, name: &str) {
@@ -864,4 +1293,104 @@ mod tests {
             "the delayed restore publishes the underlay so the sprite vanishes"
         );
     }
+
+    #[test]
+    fn m4_running_gag_dumps_animated_gag_frames() {
+        let (archive, mut wall, mut runtime) = boot();
+        let source = TestSource(&archive);
+        advance(&mut runtime, &source, &mut wall, 50);
+        assert!(runtime.record_running());
+        for _ in 0..10 {
+            advance(&mut runtime, &source, &mut wall, 50);
+        }
+        let active = runtime
+            .gag_registry
+            .engine()
+            .sprites()
+            .iter()
+            .filter(|sprite| sprite.node.play_state != 0)
+            .count();
+        assert!(active > 0, "running gag has active sprites");
+        let first = runtime.framebuffer().pixels.clone();
+        let image = visual::Image {
+            width: u32::from(runtime.framebuffer().width),
+            height: u32::from(runtime.framebuffer().height),
+            pixels: &runtime.framebuffer().pixels,
+            palette: &runtime.framebuffer().palette,
+        };
+        let path = visual::write_bmp("m4", "gag-jog-a", &image).unwrap();
+        assert_eq!(visual::read(&path).unwrap(), visual::encode_bmp(&image).unwrap());
+        visual::write_ppm("m4", "gag-jog-a", &image).unwrap();
+
+        for _ in 0..120 {
+            advance(&mut runtime, &source, &mut wall, 50);
+        }
+        let second = runtime.framebuffer().pixels.clone();
+        assert_ne!(first, second, "gag animation changes the framebuffer");
+        let image = visual::Image {
+            width: u32::from(runtime.framebuffer().width),
+            height: u32::from(runtime.framebuffer().height),
+            pixels: &runtime.framebuffer().pixels,
+            palette: &runtime.framebuffer().palette,
+        };
+        visual::write_bmp("m4", "gag-jog-b", &image).unwrap();
+        visual::write_ppm("m4", "gag-jog-b", &image).unwrap();
+    }
+
+    #[test]
+    fn sound_events_are_gated_by_enabled_and_loaded_waves() {
+        let archive = load_archive();
+        let wall = FixedWall {
+            now: 1_000,
+            date: Date::new(2026, 12, 20),
+            hm: Hm::new(14, 45),
+        };
+        struct WaveSource<'a>(&'a Archive);
+        impl AssetSource for WaveSource<'_> {
+            fn load(&self, name: &str) -> Option<&[u8]> {
+                self.0.get(name).map(|record| record.payload.as_slice())
+            }
+            fn wave(&self, id: u8) -> Option<&[u8]> {
+                if id == 1 {
+                    Some(&[])
+                } else {
+                    None
+                }
+            }
+        }
+        let source = WaveSource(&archive);
+        let settings = Settings {
+            sounds: true,
+            ..shipped_settings()
+        };
+        let mut runtime = Runtime::new(settings).unwrap();
+        runtime.init(&source, &wall).unwrap();
+        assert!(runtime.sounds().is_loaded(1));
+        assert!(!runtime.sounds().is_loaded(2));
+        assert_eq!(runtime.sounds().pending(), 0);
+
+        let mut host = DirectorHost {
+            source: &source,
+            render: &mut runtime.render,
+            framebuffer: &mut runtime.framebuffer,
+            cache: &mut runtime.cache,
+            sounds: &mut runtime.sounds,
+        };
+        host.play_sound(1);
+        host.play_sound(2);
+        host.play_sound(26);
+        assert_eq!(runtime.sounds().pending(), 1);
+        assert_eq!(runtime.sounds_mut().pop(), Some(1));
+        runtime.sounds_mut().set_enabled(false);
+        host = DirectorHost {
+            source: &source,
+            render: &mut runtime.render,
+            framebuffer: &mut runtime.framebuffer,
+            cache: &mut runtime.cache,
+            sounds: &mut runtime.sounds,
+        };
+        host.play_sound(1);
+        assert_eq!(runtime.sounds().pending(), 0);
+    }
+
 }
