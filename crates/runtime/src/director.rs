@@ -28,6 +28,7 @@ const BARE_SCENE_CHANGE: u8 = 0xFF;
 const STING_SOUND_ID: u8 = 25;
 const COOLDOWN_MIN: u16 = 180;
 const COOLDOWN_RANGE: u16 = 240;
+const INTRO_HOLD_MS: u32 = 3_000;
 
 pub struct Runtime {
     settings: Settings,
@@ -44,6 +45,8 @@ pub struct Runtime {
     ran_playlist: bool,
     rebuilds: u32,
     steps: u32,
+    intro_started: u32,
+    intro_hold_ms: u32,
     #[cfg(test)]
     wipe_draws: u32,
 }
@@ -433,6 +436,8 @@ impl Runtime {
             ran_playlist: false,
             rebuilds: 0,
             steps: 0,
+            intro_started: 0,
+            intro_hold_ms: INTRO_HOLD_MS,
             #[cfg(test)]
             wipe_draws: 0,
         })
@@ -455,6 +460,7 @@ impl Runtime {
         self.render
             .flush(&render::DEFAULT_FLUSH_ORDER, &mut self.framebuffer);
         self.clock = time::Clock::new(wall.now_ms());
+        self.intro_started = wall.now_ms();
         self.clock.set_actor(MASTER_SLOT, MASTER_PERIOD_MS);
         self.clock.set_actor(DIRECTOR_SLOT, TIMER_PERIOD_MS);
         self.ambient.scene_build(
@@ -483,8 +489,15 @@ impl Runtime {
             self.clock.advance(wall.now_ms(), &mut driver);
             driver.steps
         };
-        for _ in 0..steps {
-            self.director_step(source, wall)?;
+        // Intentional deviation: current hosts tick far faster than 1992
+        // machines, so the startup image would be replaced before it could
+        // be read. The show's first rebuild is held back for a few seconds
+        // (the clock still advances, so no catch-up burst follows).
+        let held = wall.now_ms().wrapping_sub(self.intro_started) < self.intro_hold_ms;
+        if !held {
+            for _ in 0..steps {
+                self.director_step(source, wall)?;
+            }
         }
         if self.framebuffer.dirty.is_empty() {
             Ok(0)
@@ -926,6 +939,7 @@ mod tests {
         };
         let mut runtime = Runtime::new(shipped_settings()).unwrap();
         runtime.init(&TestSource(&archive), &wall).unwrap();
+        runtime.intro_hold_ms = 0;
         // The first advance resyncs the actor clock without firing.
         runtime.tick(&TestSource(&archive), &wall).unwrap();
         assert_eq!(runtime.rebuild_count(), 0);
@@ -959,6 +973,23 @@ mod tests {
         assert!(runtime.record_running());
         assert_eq!(runtime.cooldown(), 0);
         assert!(runtime.framebuffer().dirty.len() >= 1);
+    }
+
+    #[test]
+    fn startup_image_holds_before_the_first_rebuild() {
+        let (archive, mut wall, mut runtime) = boot();
+        let source = TestSource(&archive);
+        runtime.intro_hold_ms = INTRO_HOLD_MS;
+
+        for _ in 0..40 {
+            advance(&mut runtime, &source, &mut wall, 50);
+        }
+        assert_eq!(runtime.step_count(), 0, "held steps are discarded");
+        assert_eq!(runtime.rebuild_count(), 0);
+
+        advance(&mut runtime, &source, &mut wall, 1_050);
+        assert_eq!(runtime.rebuild_count(), 1, "show starts after the hold");
+        assert!(runtime.step_count() > 0);
     }
 
     #[test]
