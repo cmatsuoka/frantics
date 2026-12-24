@@ -45,7 +45,7 @@ mod tests {
     use crate::Error;
     use crate::pal::Palette;
     use crate::scr::Scr;
-    use crate::ttm::Ttm;
+    use crate::ttm::{Ttm, TtmRecord};
 
     fn corpus_archive() -> (Archive, Vec<u8>, Vec<u8>) {
         let map = corpus::read("RESOURCE.MAP");
@@ -531,6 +531,48 @@ mod tests {
         }
         assert_eq!(files, 41);
         assert_eq!(labels, 616);
+    }
+
+    #[test]
+    fn ttm_corpus_recovers_embedded_pace_bytes() {
+        let (archive, _, _) = corpus_archive();
+        let coco = Ttm::parse(&archive.get("MJCOCO.TTM").unwrap().payload).unwrap();
+        for index in [16usize, 20] {
+            let records = &coco.pages[index].records;
+            let ops: Vec<u16> = records
+                .iter()
+                .map(|record| match record {
+                    TtmRecord::Words { opcode, .. } => *opcode,
+                    _ => panic!("unexpected record class"),
+                })
+                .collect();
+            assert_eq!(ops, vec![0xA601, 0xA504, 0xA504, 0xA504, 0xA504]);
+            for record in &records[1..] {
+                match record {
+                    TtmRecord::Words { payload, .. } => assert_eq!(payload.len(), 8),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let jog = Ttm::parse(&archive.get("MJJOG.TTM").unwrap().payload).unwrap();
+        let records = &jog.pages[36].records;
+        let ops: Vec<u16> = records
+            .iter()
+            .map(|record| match record {
+                TtmRecord::Words { opcode, .. } => *opcode,
+                _ => panic!("unexpected record class"),
+            })
+            .collect();
+        assert_eq!(ops, vec![0x1111, 0xA601, 0xA504, 0x1021]);
+        match &records[2] {
+            TtmRecord::Words { payload, .. } => {
+                assert_eq!(
+                    payload.as_slice(),
+                    &[0x8f, 0x01, 0xdb, 0x00, 0x07, 0x83, 0x00, 0x11]
+                );
+            }
+            _ => unreachable!(),
+        }
     }
 
     #[test]

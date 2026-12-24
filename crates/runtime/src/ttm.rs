@@ -62,6 +62,12 @@ fn spawn_entry(record: &TtmRecord) -> Option<SpawnEntry> {
     let TtmRecord::Words { opcode, payload } = record else {
         return None;
     };
+    if *opcode == 0x1183 {
+        return Some(SpawnEntry {
+            class: *opcode,
+            id: *opcode >> 8,
+        });
+    }
     if *opcode != OP_RESOURCE_1101 && *opcode != OP_RESOURCE_1111 {
         return None;
     }
@@ -567,6 +573,7 @@ pub struct TtmNode {
     pub pen_fg: u8,
     pub pen_bg: u8,
     pub clip: StoredClip,
+    pub held_draws: Vec<SpriteDraw>,
 }
 
 impl TtmNode {
@@ -606,6 +613,7 @@ impl TtmNode {
             pen_fg: 0,
             pen_bg: 0,
             clip: StoredClip::default(),
+            held_draws: Vec::new(),
         }
     }
 }
@@ -1621,9 +1629,29 @@ pub fn tick_node(
             current_page: node.current_page,
         };
     }
+    if node.held_draws.is_empty() && !object.held_draws.is_empty() {
+        node.held_draws = object.held_draws.clone();
+    }
     state.reposition = false;
     state.interval = -1;
     state.drawn_draws.clear();
+    state.pen_fg = node.pen_fg;
+    state.pen_bg = node.pen_bg;
+    if node.clip.enabled {
+        host.set_clip(
+            node.clip.left,
+            node.clip.top,
+            node.clip.right,
+            node.clip.bottom,
+        );
+    } else {
+        host.set_clip(
+            0,
+            0,
+            state.canvas_width.saturating_sub(1),
+            state.canvas_height.saturating_sub(1),
+        );
+    }
     let page_before = node.current_page;
     let finished = run_page_stream(object, node, state, host, rng, page_before);
     if !finished || node.node_type == 5 {
@@ -1647,9 +1675,10 @@ pub fn tick_node(
         };
     }
     if !state.drawn_draws.is_empty() {
-        object.held_draws = core::mem::take(&mut state.drawn_draws);
+        node.held_draws = core::mem::take(&mut state.drawn_draws);
+        object.held_draws = node.held_draws.clone();
     } else if state.display_mode > 2 && !state.default_blit_suppressed {
-        for draw in &object.held_draws {
+        for draw in &node.held_draws {
             if let Some(entry) = object.frame_entry(draw.slot, draw.frame) {
                 if draw.scaled {
                     host.blit_frame_scaled(entry.frame, draw.x, draw.y, draw.w, draw.h, draw.flags);
@@ -1766,6 +1795,7 @@ mod tests {
         ellipses: Vec<(i32, i32, i32, bool)>,
         copies: Vec<(Rect, Layer, Layer)>,
         published: Vec<Palette>,
+        clips: Vec<(i32, i32, i32, i32)>,
     }
 
     impl TtmHost for TraceHost {
@@ -1830,6 +1860,10 @@ mod tests {
             self.frames.push((x, y, flags.mirror_x, flags.mirror_y));
             let _ = frame;
             None
+        }
+
+        fn set_clip(&mut self, left: i32, top: i32, right: i32, bottom: i32) {
+            self.clips.push((left, top, right, bottom));
         }
     }
 
@@ -2128,6 +2162,96 @@ mod tests {
         assert!(!idle.ran);
         assert_eq!(host.frames.len(), 3);
         assert_eq!(object.held_draws.len(), 1);
+    }
+
+    #[test]
+    fn legacy_page_leading_bind_is_a_lookup_entry() {
+        let pages = vec![
+            Some(page(vec![record_words(0x1183, &[0x000c, 0x0000, 0x0000])])),
+            Some(page(vec![record_words(0x1201, &[0x0011])])),
+        ];
+        let object = TtmObject::from_pages(1, b"LEGACY.TTM", 2, pages);
+        assert_eq!(object.spawns().len(), 1);
+        assert_eq!(object.spawns()[0].id, 0x11);
+        assert_eq!(object.lookup(0x11), 0);
+    }
+
+    #[test]
+    fn concurrent_nodes_keep_their_own_held_pose() {
+        let pages = vec![
+            Some(page(vec![
+                record_words(0xA504, &[10, 20, 0, 3]),
+                record_words(0x1021, &[0]),
+            ])),
+            Some(page(vec![
+                record_words(0xA504, &[30, 40, 0, 3]),
+                record_words(0x1021, &[0]),
+            ])),
+            Some(page(vec![
+                record_words(0xA601, &[0]),
+                record_words(0x1021, &[0]),
+            ])),
+        ];
+        let mut object = TtmObject::from_pages(1, b"HOLD.TTM", 3, pages);
+        assert!(object.load_bitmap_slot(
+            3,
+            b"HOLD.BMP".to_vec(),
+            BitmapSet {
+                frames: vec![Frame {
+                    width: 4,
+                    height: 2,
+                    pixels: vec![0; 8],
+                }],
+                overlay: None,
+            }
+        ));
+        let mut state = TtmState::new();
+        let mut host = TraceHost::default();
+        let mut rng = Rng::new();
+
+        let mut node_a = TtmNode::new(1, 0, 0);
+        let mut node_b = TtmNode::new(1, 1, 1);
+        tick_node(&mut object, &mut node_a, &mut state, &mut host, &mut rng, 0);
+        tick_node(&mut object, &mut node_b, &mut state, &mut host, &mut rng, 1);
+        assert_eq!(node_a.held_draws[0].x, 10);
+        assert_eq!(node_b.held_draws[0].x, 30);
+
+        node_a.current_page = 2;
+        node_b.current_page = 2;
+        tick_node(&mut object, &mut node_a, &mut state, &mut host, &mut rng, 2);
+        assert_eq!(host.frames.last(), Some(&(10, 20, false, false)));
+        tick_node(&mut object, &mut node_b, &mut state, &mut host, &mut rng, 3);
+        assert_eq!(host.frames.last(), Some(&(30, 40, false, false)));
+
+        let mut node_c = TtmNode::new(1, 2, 2);
+        tick_node(&mut object, &mut node_c, &mut state, &mut host, &mut rng, 4);
+        assert_eq!(host.frames.last(), Some(&(30, 40, false, false)));
+    }
+
+    #[test]
+    fn pen_and_clip_globals_reload_per_node_before_the_stream() {
+        let pages = vec![
+            Some(page(vec![
+                record_words(0x2002, &[9, 8]),
+                record_words(0x4004, &[304, 303, 324, 317]),
+            ])),
+            Some(page(vec![record_words(0x1021, &[0])])),
+        ];
+        let mut object = TtmObject::from_pages(1, b"CLIP.TTM", 2, pages);
+        let mut state = TtmState::new();
+        let mut host = TraceHost::default();
+        let mut rng = Rng::new();
+
+        let mut first = TtmNode::new(1, 0, 0);
+        tick_node(&mut object, &mut first, &mut state, &mut host, &mut rng, 0);
+        assert_eq!(state.pen_fg, 9);
+        assert_eq!(host.clips.last(), Some(&(304, 303, 324, 317)));
+
+        let mut second = TtmNode::new(1, 0, 1);
+        second.pen_fg = 7;
+        tick_node(&mut object, &mut second, &mut state, &mut host, &mut rng, 1);
+        assert_eq!(state.pen_fg, 7);
+        assert_eq!(host.clips.last(), Some(&(0, 0, 639, 479)));
     }
 
     #[test]

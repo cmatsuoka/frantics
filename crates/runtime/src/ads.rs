@@ -832,10 +832,20 @@ impl AdsEngine {
 
     #[cfg(test)]
     pub fn held_snapshot(&self) -> Vec<(u16, Vec<crate::ttm::SpriteDraw>)> {
-        let mut out = Vec::new();
+        let mut out: Vec<(u16, Vec<crate::ttm::SpriteDraw>)> = Vec::new();
         if let Some(slot) = self.active_slot_ref() {
-            for object in slot.objects.objects() {
-                out.push((object.key, object.held_draws.clone()));
+            for sprite in &slot.sprites {
+                if sprite.node.held_draws.is_empty() {
+                    continue;
+                }
+                if let Some(entry) = out
+                    .iter_mut()
+                    .find(|(key, _)| *key == sprite.node.object_key)
+                {
+                    entry.1.extend(sprite.node.held_draws.iter().copied());
+                } else {
+                    out.push((sprite.node.object_key, sprite.node.held_draws.clone()));
+                }
             }
         }
         out

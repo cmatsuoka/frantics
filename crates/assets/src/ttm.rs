@@ -229,8 +229,48 @@ impl<'a> Walker<'a> {
         self.t3.len()
     }
 
-    fn word(&self, pos: usize) -> u16 {
-        u16::from_le_bytes([self.t3[pos], self.t3[pos + 1]])
+    /// A cadence byte written as the distance to the next `8N 00` tool
+    /// shape instead of the usual `7f` constant; it always follows a
+    /// `7f` pace exactly 128 bytes earlier.
+    fn value_pace(&self, pos: usize) -> bool {
+        if pos < 128 || self.t3[pos] == 0x00 || self.t3[pos] == 0x7F {
+            return false;
+        }
+        if self.t3[pos - 1] == 0xF0 {
+            return false;
+        }
+        if self.t3[pos - 128] != 0x7F {
+            return false;
+        }
+        let value = self.t3[pos] as usize;
+        let limit = core::cmp::min(self.len(), pos + 1 + value + 2);
+        let mut cursor = pos + 1;
+        while cursor + 1 < limit {
+            if (self.t3[cursor] == 0x83 || self.t3[cursor] == 0x84 || self.t3[cursor] == 0x85)
+                && self.t3[cursor + 1] == 0x00
+            {
+                return cursor - (pos + 1) == value;
+            }
+            cursor += 1;
+        }
+        false
+    }
+
+    /// Read a word starting at `pos`, hopping eligible pace sites.
+    fn read_word(&self, pos: usize, in_window: bool) -> (u16, usize) {
+        let mut bytes = [0u8; 2];
+        let mut got = 0usize;
+        let mut cursor = pos;
+        while got < 2 && cursor < self.len() {
+            if self.eligible(cursor, in_window) {
+                cursor += 1;
+                continue;
+            }
+            bytes[got] = self.t3[cursor];
+            got += 1;
+            cursor += 1;
+        }
+        (u16::from_le_bytes(bytes), cursor)
     }
 
     /// Skippable pace site: on-grid hops win over every data guard;
@@ -238,7 +278,7 @@ impl<'a> Walker<'a> {
     /// inside an n1 consume window.
     fn eligible(&self, pos: usize, in_window: bool) -> bool {
         if self.t3[pos] != 0x7F {
-            return false;
+            return self.value_pace(pos);
         }
         let on_grid = self.grid.map_or(false, |grid| pos % 128 == grid);
         if !on_grid {
@@ -336,7 +376,7 @@ impl<'a> Walker<'a> {
             if pos + 2 > len {
                 return false;
             }
-            let opcode = self.word(pos);
+            let (opcode, _) = self.read_word(pos, false);
             if opcode == TERM_EXACT || is_variant(self.t3, pos) {
                 return true;
             }
@@ -357,15 +397,19 @@ impl<'a> Walker<'a> {
         let mut w = 2 + 2 * lo as usize;
         if opcode == SK_WORD_2012 {
             w = 5;
-        } else if lo == 4 && pos + 7 <= self.len() && self.t3[pos + 5] == 0x85 {
+        } else if lo == 4 && self.sk_has_85(pos) {
             w = 8;
         }
         w
     }
 
+    fn sk_has_85(&self, pos: usize) -> bool {
+        let (_, body) = self.read_word(pos, false);
+        body + 3 <= self.len() && body + 4 <= self.len() && self.t3[body + 3] == 0x85
+    }
+
     fn sk_trusted(&self, opcode: u16, pos: usize) -> bool {
-        opcode == SK_WORD_2012
-            || (opcode & 0xF == 4 && pos + 7 <= self.len() && self.t3[pos + 5] == 0x85)
+        opcode == SK_WORD_2012 || (opcode & 0xF == 4 && self.sk_has_85(pos))
     }
 
     /// Clean-parse probe with static widths (no nested selection): returns
@@ -381,7 +425,7 @@ impl<'a> Walker<'a> {
             if pos + 2 > len {
                 return (true, None);
             }
-            let opcode = self.word(pos);
+            let (opcode, _) = self.read_word(pos, false);
             if opcode == TERM_EXACT || is_variant(self.t3, pos) {
                 return (false, None);
             }
@@ -419,12 +463,15 @@ impl<'a> Walker<'a> {
     /// an immediately-swallowed-marker fix-up.
     fn n1_width(&mut self, pos: usize) -> usize {
         let len = self.len();
-        let operand = self.word(pos + 2);
-        if pos + 5 > len {
+        let (_, body) = self.read_word(pos, false);
+        let (operand, _) = self.read_word(body, true);
+        let end4 = self.advance(pos, 4, Some((body, body + 8)));
+        let end5 = self.advance(pos, 5, Some((body, body + 9)));
+        if end5 > len {
             return 4;
         }
-        let ok4 = self.probe(pos + 4);
-        let ok5 = self.probe(pos + 5);
+        let ok4 = self.probe(end4);
+        let ok5 = self.probe(end5);
         let default = if operand >> 8 != 0 { 5 } else { 4 };
         if ok4 && !ok5 {
             return 4;
@@ -522,41 +569,42 @@ impl<'a> Walker<'a> {
     /// recursive probe. Returns `None` for a probe failure condition.
     fn step(&mut self, opcode: u16, pos: usize, depth: usize) -> Option<usize> {
         let len = self.len();
+        let (_, body) = self.read_word(pos, false);
         let lo = opcode & 0xF;
         match lo {
             0 => Some(self.advance(pos, 2, None)),
             1 => {
-                if pos + 4 > len {
+                if body + 2 > len {
                     return None;
                 }
-                let operand = self.word(pos + 2);
-                let end = if pos + 5 > len {
-                    self.advance(pos, 4, Some((pos, pos + 4)))
+                let (operand, _) = self.read_word(body, true);
+                let end4 = self.advance(pos, 4, Some((body, body + 8)));
+                let end5 = self.advance(pos, 5, Some((body, body + 9)));
+                if end4 >= len {
+                    return Some(end4);
+                }
+                let ok4 = self.probe_at(end4, depth + 1);
+                let ok5 = self.probe_at(end5, depth + 1);
+                let default = if operand >> 8 != 0 { 5 } else { 4 };
+                let width = if ok4 && !ok5 {
+                    4
+                } else if ok5 && !ok4 {
+                    5
                 } else {
-                    let ok4 = self.probe_at(pos + 4, depth + 1);
-                    let ok5 = self.probe_at(pos + 5, depth + 1);
-                    let default = if operand >> 8 != 0 { 5 } else { 4 };
-                    let width = if ok4 && !ok5 {
-                        4
-                    } else if ok5 && !ok4 {
-                        5
-                    } else {
-                        default
-                    };
-                    self.advance(pos, width, Some((pos, pos + width)))
+                    default
                 };
-                Some(end)
+                Some(self.advance(pos, width, Some((pos, pos + width))))
             }
             2..=7 => Some(self.advance(pos, self.sk_width(opcode, pos), None)),
             0xF if opcode == ARRAY_AF1F || opcode == ARRAY_AF2F => {
-                if pos + 4 > len {
+                if body + 2 > len {
                     return None;
                 }
-                let count = self.word(pos + 2) as usize;
-                Some(self.advance(pos, 4 + 4 * count, None))
+                let (count, _) = self.read_word(body, true);
+                Some(self.advance(pos, 4 + 4 * count as usize, None))
             }
             0xF => {
-                let nul = self.find_nul(pos + 2)?;
+                let nul = self.find_nul(body)?;
                 let extra = usize::from(nul + 1 < len && self.t3[nul + 1] == 0);
                 Some(nul + 1 + extra)
             }
@@ -568,15 +616,16 @@ impl<'a> Walker<'a> {
     /// nested selection.
     fn step_static(&self, opcode: u16, pos: usize) -> Option<usize> {
         let len = self.len();
+        let (_, body) = self.read_word(pos, false);
         let lo = opcode & 0xF;
         match lo {
             0 => Some(self.advance(pos, 2, None)),
             1 => {
-                if pos + 4 > len {
+                if body + 2 > len {
                     return None;
                 }
-                let operand = self.word(pos + 2);
-                let width = if opcode == RESOURCE_FORM || pos + 5 > len {
+                let (operand, _) = self.read_word(body, true);
+                let width = if opcode == RESOURCE_FORM {
                     4
                 } else if operand >> 8 != 0 {
                     5
@@ -587,14 +636,14 @@ impl<'a> Walker<'a> {
             }
             2..=7 => Some(self.advance(pos, self.sk_width(opcode, pos), None)),
             0xF if opcode == ARRAY_AF1F || opcode == ARRAY_AF2F => {
-                if pos + 4 > len {
+                if body + 2 > len {
                     return None;
                 }
-                let count = self.word(pos + 2) as usize;
-                Some(self.advance(pos, 4 + 4 * count, None))
+                let (count, _) = self.read_word(body, true);
+                Some(self.advance(pos, 4 + 4 * count as usize, None))
             }
             0xF => {
-                let nul = self.find_nul(pos + 2)?;
+                let nul = self.find_nul(body)?;
                 let extra = usize::from(nul + 1 < len && self.t3[nul + 1] == 0);
                 Some(nul + 1 + extra)
             }
@@ -657,13 +706,13 @@ impl<'a> Walker<'a> {
                 pos += 5;
                 continue;
             }
-            let opcode = self.word(pos);
+            let (opcode, body) = self.read_word(pos, false);
             if opcode == TERM_EXACT || is_variant(self.t3, pos) {
                 page += 1;
                 pages.push(TtmPage {
                     records: core::mem::take(&mut current),
                 });
-                pos += usize::from(opcode != TERM_EXACT) + 2;
+                pos = if opcode == TERM_EXACT { body } else { pos + 3 };
                 pos = self.skip_stray(pos);
                 continue;
             }
@@ -677,13 +726,13 @@ impl<'a> Walker<'a> {
                     pos = self.advance(pos, 2, None);
                 }
                 1 => {
-                    if pos + 4 > len {
+                    if body + 2 > len {
                         return Err(Error::InvalidFormat);
                     }
                     let width = self.n1_width(pos);
-                    let window = (pos, pos + width);
+                    let window = (body, body + width + 8);
                     let end = self.advance(pos, width, Some(window));
-                    let payload = self.collect_range(pos + 2, end, Some(window));
+                    let payload = self.collect_range(body, end, Some(window));
                     current.push(TtmRecord::Words {
                         opcode: normalize(opcode),
                         payload,
@@ -693,7 +742,7 @@ impl<'a> Walker<'a> {
                 2..=7 => {
                     let width = self.sk_width_decide(pos, opcode);
                     let end = self.advance(pos, width, None);
-                    let payload = self.collect_range(pos + 2, end, None);
+                    let payload = self.collect_range(body, end, None);
                     current.push(TtmRecord::Words {
                         opcode: normalize(opcode),
                         payload,
@@ -701,13 +750,14 @@ impl<'a> Walker<'a> {
                     pos = end;
                 }
                 0xF if opcode == ARRAY_AF1F || opcode == ARRAY_AF2F => {
-                    if pos + 4 > len {
+                    if body + 2 > len {
                         return Err(Error::InvalidFormat);
                     }
-                    let count = self.word(pos + 2) as usize;
+                    let (count, _) = self.read_word(body, true);
+                    let count = count as usize;
                     let width = 4 + 4 * count;
                     let end = self.advance(pos, width, None);
-                    let payload = self.collect_range(pos + 2, end, None);
+                    let payload = self.collect_range(body, end, None);
                     // The payload leads with the count field, already read
                     // physically; entries follow as counted pairs.
                     let entries = Self::parse_array(&payload, count)?;
@@ -718,14 +768,14 @@ impl<'a> Walker<'a> {
                     pos = end;
                 }
                 0xF => {
-                    let text_end = match self.find_nul(pos + 2) {
+                    let text_end = match self.find_nul(body) {
                         Some(end) => end,
                         None => {
                             return Err(Error::InvalidFormat);
                         }
                     };
                     let mut text = Vec::new();
-                    for cursor in pos + 2..text_end {
+                    for cursor in body..text_end {
                         if !self.eligible(cursor, false) {
                             text.push(self.t3[cursor]);
                         }
