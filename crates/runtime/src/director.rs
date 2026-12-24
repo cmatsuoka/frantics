@@ -314,33 +314,36 @@ impl TtmHost for DirectorHost<'_> {
     }
 
     fn capture_region(&mut self, rect: Rect) -> Option<Vec<u8>> {
-        let width = i32::from(self.framebuffer.width);
-        let height = i32::from(self.framebuffer.height);
+        let width = self.render.buffers.width;
+        let height = self.render.buffers.height;
         let clipped = rect.intersect(&Rect::new(0, 0, width, height))?;
+        let surface = self.render.buffers.get(BufferId::Shown);
         let mut pixels = Vec::with_capacity((clipped.w * clipped.h) as usize);
         for y in clipped.y..clipped.bottom() {
             let start = y as usize * width as usize + clipped.x as usize;
-            pixels.extend_from_slice(&self.framebuffer.pixels[start..start + clipped.w as usize]);
+            pixels.extend_from_slice(&surface[start..start + clipped.w as usize]);
         }
         Some(pixels)
     }
 
     fn restore_region(&mut self, rect: Rect, pixels: &[u8]) {
-        let width = i32::from(self.framebuffer.width);
-        let height = i32::from(self.framebuffer.height);
+        let width = self.render.buffers.width;
+        let height = self.render.buffers.height;
         let Some(clipped) = rect.intersect(&Rect::new(0, 0, width, height)) else {
             return;
         };
         if pixels.len() < (clipped.w * clipped.h) as usize {
             return;
         }
+        // No framebuffer dirty marking: the caller presents right after,
+        // and flush marks dirty when it copies Shown into the framebuffer.
+        let surface = self.render.buffers.get_mut(BufferId::Shown);
         for y in 0..clipped.h {
             let dst = (clipped.y + y) as usize * width as usize + clipped.x as usize;
             let src = y as usize * clipped.w as usize;
-            self.framebuffer.pixels[dst..dst + clipped.w as usize]
+            surface[dst..dst + clipped.w as usize]
                 .copy_from_slice(&pixels[src..src + clipped.w as usize]);
         }
-        self.framebuffer.mark_dirty(clipped);
     }
 }
 
@@ -1391,6 +1394,83 @@ mod tests {
         };
         host.play_sound(1);
         assert_eq!(runtime.sounds().pending(), 0);
+    }
+
+    #[test]
+    fn moving_object_leaves_no_trail_after_capture_restore() {
+        let archive = load_archive();
+        let wall = FixedWall {
+            now: 1_000,
+            date: Date::new(2026, 12, 20),
+            hm: Hm::new(14, 45),
+        };
+        let source = TestSource(&archive);
+        let mut runtime = Runtime::new(shipped_settings()).unwrap();
+        runtime.init(&source, &wall).unwrap();
+
+        let rect_a = Rect::new(120, 120, 8, 8);
+        let rect_b = Rect::new(160, 120, 8, 8);
+        let union = Rect::new(120, 120, 48, 8);
+
+        // Capture before drawing, mirroring the a054-before-a064 page order.
+        let captured = {
+            let mut host = DirectorHost {
+                source: &source,
+                render: &mut runtime.render,
+                framebuffer: &mut runtime.framebuffer,
+                cache: &mut runtime.cache,
+                sounds: &mut runtime.sounds,
+            };
+            let captured = host.capture_region(union).expect("union rect is on-canvas");
+            host.draw_rect(rect_a, 2, true, 2);
+            captured
+        };
+        let Runtime {
+            render,
+            framebuffer,
+            ..
+        } = &mut runtime;
+        render.flush(&render::DEFAULT_FLUSH_ORDER, framebuffer);
+
+        {
+            let mut host = DirectorHost {
+                source: &source,
+                render: &mut runtime.render,
+                framebuffer: &mut runtime.framebuffer,
+                cache: &mut runtime.cache,
+                sounds: &mut runtime.sounds,
+            };
+            host.restore_region(union, &captured);
+            host.present_rect(union);
+            host.draw_rect(rect_b, 5, true, 5);
+        }
+        let Runtime {
+            render,
+            framebuffer,
+            ..
+        } = &mut runtime;
+        render.flush(&render::DEFAULT_FLUSH_ORDER, framebuffer);
+
+        let fb_width = runtime.framebuffer.width as usize;
+        for y in rect_a.y..rect_a.bottom() {
+            for x in rect_a.x..rect_a.right() {
+                let offset = (y - union.y) as usize * union.w as usize + (x - union.x) as usize;
+                assert_eq!(
+                    runtime.framebuffer.pixels[y as usize * fb_width + x as usize],
+                    captured[offset],
+                    "pixel ({x},{y}) keeps its background after the move"
+                );
+            }
+        }
+        for y in rect_b.y..rect_b.bottom() {
+            for x in rect_b.x..rect_b.right() {
+                assert_eq!(
+                    runtime.framebuffer.pixels[y as usize * fb_width + x as usize],
+                    5,
+                    "pixel ({x},{y}) shows the new frame"
+                );
+            }
+        }
     }
 
 }
