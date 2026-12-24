@@ -79,6 +79,9 @@ impl ExitGuard {
                 self.run_gate()
             }
             InputEvent::MouseMove { x, y, .. } => {
+                if self.gate_active {
+                    return ExitAction::Ignore;
+                }
                 let Some(origin) = self.drag_origin else {
                     self.drag_origin = Some((x, y));
                     return ExitAction::Ignore;
@@ -174,6 +177,25 @@ mod tests {
         assert_eq!(guard.handle_input(&InputEvent::Char(b'x' as u32)), ExitAction::Prompt);
         assert!(guard.resolve_gate(Some(b"secret")));
         assert!(!guard.gate_active());
+    }
+
+    #[test]
+    fn mouse_motion_during_gate_does_not_arm_drag_origin() {
+        let mut guard = ExitGuard::new(encode(b"secret"));
+        assert_eq!(guard.handle_input(&InputEvent::ButtonDown { x: 3, y: 4, button: 0 }), ExitAction::Prompt);
+        assert!(guard.gate_active());
+        assert_eq!(guard.handle_input(&InputEvent::MouseMove { x: 0, y: 0, mask: 0 }), ExitAction::Ignore);
+        guard.cancel_gate();
+        assert!(!guard.gate_active());
+        assert_eq!(guard.handle_input(&InputEvent::MouseMove { x: 10, y: 10, mask: 0 }), ExitAction::Ignore);
+        assert_eq!(guard.handle_input(&InputEvent::MouseMove { x: 11, y: 10, mask: 0 }), ExitAction::Ignore);
+
+        let mut guard = ExitGuard::new(encode(b"secret"));
+        assert_eq!(guard.handle_input(&InputEvent::Char(b'a' as u32)), ExitAction::Prompt);
+        assert_eq!(guard.handle_input(&InputEvent::MouseMove { x: 5, y: 5, mask: 0 }), ExitAction::Ignore);
+        assert!(!guard.resolve_gate(Some(b"wrong")));
+        assert!(!guard.gate_active());
+        assert_eq!(guard.handle_input(&InputEvent::MouseMove { x: 20, y: 20, mask: 0 }), ExitAction::Ignore);
     }
 
     #[test]
