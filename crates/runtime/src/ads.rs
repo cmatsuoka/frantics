@@ -830,6 +830,17 @@ impl AdsEngine {
             .unwrap_or(&[])
     }
 
+    #[cfg(test)]
+    pub fn held_snapshot(&self) -> Vec<(u16, Vec<crate::ttm::SpriteDraw>)> {
+        let mut out = Vec::new();
+        if let Some(slot) = self.active_slot_ref() {
+            for object in slot.objects.objects() {
+                out.push((object.key, object.held_draws.clone()));
+            }
+        }
+        out
+    }
+
     pub fn tick(
         &mut self,
         host: &mut dyn TtmHost,

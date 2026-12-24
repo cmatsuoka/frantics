@@ -119,6 +119,7 @@ pub struct TtmObject {
     pub palette_slots: [Option<Palette>; PALETTE_SLOTS],
     pub captures: [CaptureSlot; CAPTURE_SLOTS],
     pub resource_cells: [bool; RESOURCE_SLOTS],
+    pub held_draws: Vec<SpriteDraw>,
 }
 
 impl TtmObject {
@@ -175,6 +176,7 @@ impl TtmObject {
             palette_slots: core::array::from_fn(|_| None),
             captures: core::array::from_fn(|_| CaptureSlot::default()),
             resource_cells: [false; RESOURCE_SLOTS],
+            held_draws: Vec::new(),
         }
     }
 
@@ -527,6 +529,18 @@ pub struct StoredClip {
     pub enabled: bool,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SpriteDraw {
+    pub slot: u16,
+    pub frame: u16,
+    pub x: i32,
+    pub y: i32,
+    pub scaled: bool,
+    pub w: i32,
+    pub h: i32,
+    pub flags: BlitFlags,
+}
+
 #[derive(Clone, Debug)]
 pub struct TtmNode {
     pub object_key: u16,
@@ -650,6 +664,7 @@ pub struct TtmState {
     pub deferred_load: bool,
     pub scroll_offset: u32,
     pub row_cull_bound: i32,
+    pub drawn_draws: Vec<SpriteDraw>,
 }
 
 impl Default for TtmState {
@@ -679,6 +694,7 @@ impl Default for TtmState {
             deferred_load: false,
             scroll_offset: 0,
             row_cull_bound: 0,
+            drawn_draws: Vec::new(),
         }
     }
 }
@@ -1266,7 +1282,8 @@ fn a_class_effect(
             let subtype = ((opcode >> 4) & 0xF) as u8;
             if (opcode & 0xF) != 7 {
                 if let Some(entry) = object.frame_entry(p3, p2) {
-                    let flags = if (opcode & 0xF) == 6 {
+                    let scaled = (opcode & 0xF) == 6;
+                    let flags = if scaled {
                         BlitFlags {
                             mirror_x: subtype & 2 != 0,
                             mirror_y: subtype & 1 != 0,
@@ -1279,17 +1296,40 @@ fn a_class_effect(
                             mirror_y: vertical,
                         }
                     };
-                    if (opcode & 0xF) == 6 {
-                        host.blit_frame_scaled(
-                            entry.frame,
-                            sign_extend(x),
-                            sign_extend(y),
-                            sign_extend(p4),
-                            sign_extend(p5),
-                            flags,
-                        );
+                    let sx = sign_extend(x);
+                    let sy = sign_extend(y);
+                    let sw = if scaled { sign_extend(p4) } else { 0 };
+                    let sh = if scaled { sign_extend(p5) } else { 0 };
+                    if scaled {
+                        host.blit_frame_scaled(entry.frame, sx, sy, sw, sh, flags);
                     } else {
-                        host.blit_frame(entry.frame, sign_extend(x), sign_extend(y), flags);
+                        host.blit_frame(entry.frame, sx, sy, flags);
+                    }
+                    let dw = if scaled {
+                        sw
+                    } else {
+                        i32::from(entry.frame.width)
+                    };
+                    let dh = if scaled {
+                        sh
+                    } else {
+                        i32::from(entry.frame.height) + 2
+                    };
+                    if sx < state.canvas_width
+                        && sy < state.canvas_height
+                        && sx.wrapping_add(dw) > 0
+                        && sy.wrapping_add(dh) > 0
+                    {
+                        state.drawn_draws.push(SpriteDraw {
+                            slot: p3,
+                            frame: p2,
+                            x: sx,
+                            y: sy,
+                            scaled,
+                            w: sw,
+                            h: sh,
+                            flags,
+                        });
                     }
                 }
             }
@@ -1583,9 +1623,11 @@ pub fn tick_node(
     }
     state.reposition = false;
     state.interval = -1;
+    state.drawn_draws.clear();
     let page_before = node.current_page;
     let finished = run_page_stream(object, node, state, host, rng, page_before);
     if !finished || node.node_type == 5 {
+        state.drawn_draws.clear();
         if node.node_type != 5 {
             node.pending_page = node.base_page;
             node.play_state = 4;
@@ -1603,6 +1645,28 @@ pub fn tick_node(
             advanced: false,
             current_page: node.current_page,
         };
+    }
+    if !state.drawn_draws.is_empty() {
+        object.held_draws = core::mem::take(&mut state.drawn_draws);
+    } else if state.display_mode > 2 && !state.default_blit_suppressed {
+        for draw in &object.held_draws {
+            if let Some(entry) = object.frame_entry(draw.slot, draw.frame) {
+                if draw.scaled {
+                    host.blit_frame_scaled(entry.frame, draw.x, draw.y, draw.w, draw.h, draw.flags);
+                    default_blit(host, state, draw.x, draw.y, draw.w, draw.h);
+                } else {
+                    host.blit_frame(entry.frame, draw.x, draw.y, draw.flags);
+                    default_blit(
+                        host,
+                        state,
+                        draw.x,
+                        draw.y,
+                        entry.frame.width as i32,
+                        entry.frame.height as i32 + 2,
+                    );
+                }
+            }
+        }
     }
     node.idle_latch = true;
     node.last_armed = node.current_page;
@@ -2002,6 +2066,68 @@ mod tests {
         assert_eq!(node.current_page, 0);
         assert_eq!(node.play_state, 4);
         assert_eq!(node.interval, 0);
+    }
+
+    #[test]
+    fn wait_page_replays_the_last_drawn_sprite_pose() {
+        let pages = vec![
+            Some(page(vec![
+                record_words(0xA504, &[10, 20, 0, 3]),
+                record_words(0x1021, &[0]),
+            ])),
+            Some(page(vec![
+                record_words(0xA601, &[0]),
+                record_words(0x1021, &[0]),
+            ])),
+            Some(page(vec![record_words(0x1021, &[0])])),
+        ];
+        let mut object = TtmObject::from_pages(1, b"HOLD.TTM", 3, pages);
+        assert!(object.load_bitmap_slot(
+            3,
+            b"HOLD.BMP".to_vec(),
+            BitmapSet {
+                frames: vec![Frame {
+                    width: 4,
+                    height: 2,
+                    pixels: vec![0; 8],
+                }],
+                overlay: None,
+            }
+        ));
+        let mut node = TtmNode::new(1, 0, 0);
+        let mut state = TtmState::new();
+        let mut host = TraceHost::default();
+        let mut rng = Rng::new();
+
+        let first = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 0);
+        assert!(first.finished);
+        assert_eq!(host.frames.len(), 1);
+        assert_eq!(host.presents, vec![Rect::new(10, 20, 4, 4)]);
+        assert_eq!(object.held_draws.len(), 1);
+        assert_eq!(node.current_page, 1);
+
+        let wait = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 1);
+        assert!(wait.finished);
+        assert_eq!(host.frames.len(), 2);
+        assert_eq!(host.frames[1], (10, 20, false, false));
+        assert_eq!(host.presents.len(), 2);
+        assert_eq!(host.presents[1], Rect::new(10, 20, 4, 4));
+        assert_eq!(node.current_page, 2);
+
+        let bare = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 2);
+        assert!(bare.finished);
+        assert_eq!(host.frames.len(), 3);
+        assert_eq!(node.current_page, 3);
+
+        let done = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 3);
+        assert!(!done.finished);
+        assert_eq!(node.play_state, 4);
+        assert_eq!(host.frames.len(), 3);
+
+        let idle = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 4);
+        assert!(!idle.ran);
+        assert_eq!(host.frames.len(), 3);
+        assert_eq!(object.held_draws.len(), 1);
     }
 
     #[test]

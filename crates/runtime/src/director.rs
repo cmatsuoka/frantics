@@ -1577,4 +1577,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn jog_gag_keeps_a_sprite_pose_after_the_first_draw() {
+        let (archive, mut wall, mut runtime) = boot();
+        let source = TestSource(&archive);
+        advance(&mut runtime, &source, &mut wall, 50);
+        let mut tracking = false;
+        for _ in 2..=1000u32 {
+            advance(&mut runtime, &source, &mut wall, 50);
+            let jogging = runtime.current_record().map(|record| record.type_id) == Some(111);
+            if !jogging {
+                if tracking {
+                    break;
+                }
+                continue;
+            }
+            let engine = runtime.gag_registry.engine();
+            let active_keys: Vec<u16> = engine
+                .sprites()
+                .iter()
+                .filter(|sprite| {
+                    sprite.node.node_type != 6 && matches!(sprite.node.play_state, 1 | 2 | 3 | 5)
+                })
+                .map(|sprite| sprite.node.object_key)
+                .collect();
+            if active_keys.is_empty() {
+                continue;
+            }
+            let held: usize = engine
+                .held_snapshot()
+                .iter()
+                .filter(|(key, _)| active_keys.contains(key))
+                .map(|(_, draws)| draws.len())
+                .sum();
+            if held > 0 {
+                tracking = true;
+            } else if tracking {
+                panic!("sprite pose lost mid-gag with active objects {active_keys:?}");
+            }
+        }
+        assert!(tracking, "the jog gag never drew a sprite pose");
+    }
 }
