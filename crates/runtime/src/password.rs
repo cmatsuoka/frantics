@@ -83,7 +83,8 @@ impl ExitGuard {
                     self.drag_origin = Some((x, y));
                     return ExitAction::Ignore;
                 };
-                if (x - origin.0).abs().saturating_add((y - origin.1).abs()) > DRAG_THRESHOLD {
+                let moved = x.abs_diff(origin.0).saturating_add(y.abs_diff(origin.1));
+                if moved > DRAG_THRESHOLD.unsigned_abs() {
                     self.drag_origin = None;
                     self.run_gate()
                 } else {
@@ -173,6 +174,43 @@ mod tests {
         assert_eq!(guard.handle_input(&InputEvent::Char(b'x' as u32)), ExitAction::Prompt);
         assert!(guard.resolve_gate(Some(b"secret")));
         assert!(!guard.gate_active());
+    }
+
+    #[test]
+    fn drag_threshold_survives_extreme_coordinates() {
+        let mut guard = ExitGuard::new(encode(b"secret"));
+        assert_eq!(
+            guard.handle_input(&InputEvent::MouseMove { x: 0, y: 0, mask: 0 }),
+            ExitAction::Ignore
+        );
+        assert_eq!(
+            guard.handle_input(&InputEvent::MouseMove { x: i32::MIN, y: 0, mask: 0 }),
+            ExitAction::Prompt
+        );
+        assert!(guard.gate_active());
+        assert_eq!(
+            guard.handle_input(&InputEvent::MouseMove { x: 1, y: 1, mask: 0 }),
+            ExitAction::Ignore
+        );
+
+        let mut guard = ExitGuard::new(encode(b"secret"));
+        assert_eq!(
+            guard.handle_input(&InputEvent::MouseMove {
+                x: i32::MAX,
+                y: i32::MAX,
+                mask: 0
+            }),
+            ExitAction::Ignore
+        );
+        assert_eq!(
+            guard.handle_input(&InputEvent::MouseMove {
+                x: i32::MIN,
+                y: i32::MIN,
+                mask: 0
+            }),
+            ExitAction::Prompt
+        );
+        assert!(guard.gate_active());
     }
 
     #[test]
