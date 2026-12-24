@@ -596,17 +596,20 @@ impl Runtime {
     }
 
     fn gag_activate(&mut self, source: &dyn AssetSource, record: Recipe) -> bool {
-        let (panorama_x, panorama_y) = if record.flags & 0x400 != 0 {
-            if self.ambient.modes.scene_mode == crate::ambient::SceneMode::Indoor {
-                (0, 0)
-            } else {
-                (
-                    self.ambient.panorama_origin.0.wrapping_add(0x110),
-                    self.ambient.panorama_origin.1,
-                )
-            }
+        // Every arm recomputes the origin from the scene origin; adjusting
+        // the current value would carry a scroll shift into later gags.
+        let indoor = self.ambient.modes.scene_mode == crate::ambient::SceneMode::Indoor;
+        let (panorama_x, panorama_y) = if indoor {
+            (0, 0)
         } else {
-            self.ambient.panorama_origin
+            let (scene_x, scene_y) = self.ambient.scene_origin;
+            let base_x = scene_x.wrapping_add(1);
+            let x = if record.flags & 0x400 != 0 {
+                base_x.wrapping_add(0x110)
+            } else {
+                base_x
+            };
+            (x, scene_y)
         };
         self.ambient.panorama_origin = (panorama_x, panorama_y);
         let Some(handle) = self.gag_registry.resolve(record.type_id, source) else {
@@ -1059,6 +1062,52 @@ mod tests {
         assert_eq!(runtime.scene_modes().layout_variant, Some(0));
         assert_eq!(runtime.scene_modes().placement_mask, 2);
         assert_eq!(runtime.cooldown(), 0);
+    }
+
+    #[test]
+    fn gag_arms_recompute_the_panorama_origin_each_time() {
+        let (archive, mut wall, mut runtime) = boot();
+        let source = TestSource(&archive);
+        advance(&mut runtime, &source, &mut wall, 50);
+
+        let recipe = runtime.record(runtime.playlist()[0]).unwrap();
+        assert_ne!(recipe.type_id, BARE_SCENE_CHANGE);
+        let base = (
+            runtime.ambient.scene_origin.0.wrapping_add(1),
+            runtime.ambient.scene_origin.1,
+        );
+
+        let mut plain = recipe;
+        plain.flags &= !0x400;
+        let mut scroll = recipe;
+        scroll.flags |= 0x400;
+
+        assert!(runtime.gag_activate(&source, plain));
+        assert_eq!(runtime.ambient.panorama_origin, base);
+
+        assert!(runtime.gag_activate(&source, scroll));
+        assert_eq!(
+            runtime.ambient.panorama_origin,
+            (base.0.wrapping_add(0x110), base.1)
+        );
+
+        assert!(runtime.gag_activate(&source, plain));
+        assert_eq!(
+            runtime.ambient.panorama_origin, base,
+            "an unflagged arm after a flagged one returns to the base origin"
+        );
+
+        assert!(runtime.gag_activate(&source, scroll));
+        assert!(runtime.gag_activate(&source, scroll));
+        assert_eq!(
+            runtime.ambient.panorama_origin,
+            (base.0.wrapping_add(0x110), base.1),
+            "flagged arms do not accumulate the scroll shift"
+        );
+
+        runtime.ambient.modes.scene_mode = crate::ambient::SceneMode::Indoor;
+        assert!(runtime.gag_activate(&source, scroll));
+        assert_eq!(runtime.ambient.panorama_origin, (0, 0));
     }
 
     fn dump(runtime: &Runtime, name: &str) {
