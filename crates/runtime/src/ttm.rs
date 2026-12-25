@@ -757,35 +757,6 @@ fn default_blit(host: &mut dyn TtmHost, state: &TtmState, x: i32, y: i32, w: i32
     host.default_blit(Rect::new(x, y, w, h), state.display_mode > 2);
 }
 
-fn draw_rect(object: &TtmObject, draw: &SpriteDraw) -> Option<Rect> {
-    if draw.scaled {
-        Some(Rect::new(draw.x, draw.y, draw.w, draw.h))
-    } else {
-        object.frame_entry(draw.slot, draw.frame).map(|entry| {
-            Rect::new(
-                draw.x,
-                draw.y,
-                entry.frame.width as i32,
-                entry.frame.height as i32 + 2,
-            )
-        })
-    }
-}
-
-fn keep_pose(old: &SpriteDraw, drawn: &[SpriteDraw], object: &TtmObject) -> bool {
-    match draw_rect(object, old) {
-        Some(rect) => {
-            if rect.w.saturating_mul(rect.h) <= 0 {
-                return false;
-            }
-            !drawn
-                .iter()
-                .any(|new| new.slot == old.slot && draw_rect(object, new).is_some())
-        }
-        None => false,
-    }
-}
-
 fn seed_current(object: &TtmObject, versions: &[u32; FRAME_SLOTS], draw: &SpriteDraw) -> bool {
     match (
         object.slot_versions.get(draw.slot as usize),
@@ -1769,32 +1740,20 @@ pub fn tick_node(
                 touched.push(pose.slot);
             }
         }
+        object.held_draws.clear();
         for &slot in &touched {
             if let Some(version) = object.slot_versions.get_mut(slot as usize) {
                 *version = version.wrapping_add(1);
             }
-            object.held_draws.retain(|old| old.slot != slot);
             for pose in &drawn {
                 if pose.slot == slot && !object.held_draws.contains(pose) {
                     object.held_draws.push(*pose);
                 }
             }
         }
-        let seed_versions = node.seed_versions;
-        let previous = core::mem::take(&mut node.held_draws);
-        let kept: Vec<SpriteDraw> = previous
-            .into_iter()
-            .filter(|old| keep_pose(old, &drawn, object))
-            .collect();
-        node.seed_draws.retain(|old| {
-            seed_current(object, &seed_versions, old) && keep_pose(old, &drawn, object)
-        });
-        if replay_held {
-            replay_draws(host, state, object, &kept);
-            replay_draws(host, state, object, &node.seed_draws);
-        }
+        node.seed_draws.clear();
         let mut merged: Vec<SpriteDraw> = Vec::new();
-        for pose in drawn.into_iter().chain(kept) {
+        for pose in drawn {
             if !merged.contains(&pose) {
                 merged.push(pose);
             }
@@ -2277,6 +2236,49 @@ mod tests {
     }
 
     #[test]
+    fn new_page_drops_poses_from_slots_it_no_longer_draws() {
+        let pages = vec![
+            Some(page(vec![
+                record_words(0xA504, &[10, 20, 0, 1]),
+                record_words(0xA504, &[30, 40, 0, 3]),
+                record_words(0x1021, &[0]),
+            ])),
+            Some(page(vec![
+                record_words(0xA504, &[50, 60, 0, 3]),
+                record_words(0x1021, &[0]),
+            ])),
+            Some(page(vec![record_words(0x1021, &[0])])),
+        ];
+        let mut object = TtmObject::from_pages(1, b"POSE.TTM", 3, pages);
+        for slot in [1, 3] {
+            assert!(object.load_bitmap_slot(
+                slot,
+                Vec::new(),
+                BitmapSet {
+                    frames: vec![Frame {
+                        width: 4,
+                        height: 2,
+                        pixels: vec![0; 8]
+                    }],
+                    overlay: None,
+                }
+            ));
+        }
+        let mut node = TtmNode::new(1, 0, 0);
+        let mut state = TtmState::new();
+        let mut host = TraceHost::default();
+        let mut rng = Rng::new();
+        tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 0);
+        assert_eq!(node.held_draws.len(), 2);
+        tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 1);
+        assert_eq!(node.held_draws.len(), 1);
+        assert_eq!(node.held_draws[0].slot, 3);
+        let before = host.frames.len();
+        tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 2);
+        assert_eq!(host.frames[before..], [(50, 60, false, false)]);
+    }
+
+    #[test]
     fn legacy_page_leading_bind_registers_a_spawn_but_not_a_lookup() {
         let pages = vec![
             Some(page(vec![record_words(0x1183, &[0x000c, 0x0000, 0x0000])])),
@@ -2341,7 +2343,7 @@ mod tests {
     }
 
     #[test]
-    fn seed_pose_is_dropped_when_a_sibling_draws_the_slot() {
+    fn new_frame_replaces_inherited_pose_even_across_slots() {
         let pages = vec![
             Some(page(vec![
                 record_words(0xA504, &[10, 20, 0, 3]),
@@ -2400,8 +2402,7 @@ mod tests {
         tick_node(&mut object, &mut node_b, &mut state, &mut host, &mut rng, 0);
         assert_eq!(node_b.held_draws.len(), 1);
         assert_eq!(node_b.held_draws[0].slot, 2);
-        assert_eq!(node_b.seed_draws.len(), 1);
-        assert_eq!(node_b.seed_draws[0].slot, 3);
+        assert!(node_b.seed_draws.is_empty());
 
         node_a.current_page = 1;
         tick_node(&mut object, &mut node_a, &mut state, &mut host, &mut rng, 0);
@@ -2414,12 +2415,11 @@ mod tests {
         assert_eq!(host.frames[before..], [(50, 60, false, false)]);
 
         let held_slots: Vec<u16> = object.held_draws.iter().map(|draw| draw.slot).collect();
-        assert!(held_slots.contains(&2));
-        assert!(held_slots.contains(&3));
+        assert_eq!(held_slots, [2]);
         assert!(object
             .held_draws
             .iter()
-            .any(|draw| draw.slot == 3 && draw.x == 30));
+            .any(|draw| draw.slot == 2 && draw.x == 50));
     }
 
     #[test]
