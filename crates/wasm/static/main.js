@@ -31,9 +31,9 @@ function setStatus(text) {
   statusEl.textContent = text;
 }
 
-// Try each candidate path relative to the page; `make preview` serves the
-// resources under `resources/`, while serving the repo root uses the
-// `../../../resources/` fallback.
+// Try each candidate path relative to the page; serving
+// `crates/wasm/static` resolves `resources/`, while serving the repo root
+// uses the `../../../resources/` fallback.
 async function loadBytes(candidates) {
   let lastError;
   for (const relative of candidates) {
