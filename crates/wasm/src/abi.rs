@@ -26,6 +26,8 @@ use crate::alloc::{heap_alloc, heap_free};
 const PAGE_SIZE: usize = 65_536;
 const TICK_ERROR: u32 = 0x8000_0000;
 const DEBUG_SLOTS: usize = 13;
+const WAVE_SLOTS: usize = 25;
+const SETTINGS_SLOTS: usize = 7;
 
 pub const ERR_NOT_INIT: i32 = -1;
 pub const ERR_INVALID_ARG: i32 = -2;
@@ -39,16 +41,34 @@ struct PreviewState {
     runtime: Runtime,
     date: Date,
     hm: Hm,
+    waves: [Vec<u8>; WAVE_SLOTS],
     dirty_staging: Vec<u16>,
     debug_staging: Vec<u32>,
+    settings_staging: [u32; SETTINGS_SLOTS],
 }
 
-/// Read-only view of the uploaded archive for the runtime's loaders.
-struct ArchiveSource<'a>(&'a Archive);
+/// Read-only view of the uploaded archive and waves for the runtime's
+/// loaders; wave slots are indexed by sound id minus one.
+struct PreviewSource<'a> {
+    archive: &'a Archive,
+    waves: &'a [Vec<u8>],
+}
 
-impl AssetSource for ArchiveSource<'_> {
+impl AssetSource for PreviewSource<'_> {
     fn load(&self, name: &str) -> Option<&[u8]> {
-        self.0.get(name).map(|record| record.payload.as_slice())
+        self.archive
+            .get(name)
+            .map(|record| record.payload.as_slice())
+    }
+
+    fn wave(&self, id: u8) -> Option<&[u8]> {
+        let slot = id.checked_sub(1)? as usize;
+        let wave = self.waves.get(slot)?;
+        if wave.is_empty() {
+            None
+        } else {
+            Some(wave.as_slice())
+        }
     }
 }
 
@@ -155,10 +175,66 @@ pub extern "C" fn antics_set_archive(
         runtime,
         date: Date::new(2000, 1, 1),
         hm: Hm::new(12, 0),
+        waves: core::array::from_fn(|_| Vec::new()),
         dirty_staging: Vec::new(),
         debug_staging: Vec::new(),
+        settings_staging: [0; SETTINGS_SLOTS],
     });
     0
+}
+
+/// Upload one WAVE resource (`id` 1..=25) so `antics_init` can mark the
+/// sound queue ready for that id. Returns 0 on success or a negative
+/// error code.
+#[no_mangle]
+pub extern "C" fn antics_set_wave(id: u32, ptr: u32, len: u32) -> i32 {
+    if !(1..=WAVE_SLOTS as u32).contains(&id) {
+        return ERR_INVALID_ARG;
+    }
+    let bytes = match unsafe { input_bytes(ptr, len) } {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    let Some(state) = state().as_mut() else {
+        return ERR_NOT_INIT;
+    };
+    state.waves[id as usize - 1].clear();
+    state.waves[id as usize - 1].extend_from_slice(bytes);
+    0
+}
+
+/// Pop the oldest queued sound id; -1 when the queue is empty.
+#[no_mangle]
+pub extern "C" fn antics_sound_pop() -> i32 {
+    let Some(state) = state().as_mut() else {
+        return -1;
+    };
+    match state.runtime.sounds_mut().pop() {
+        Some(id) => id as i32,
+        None => -1,
+    }
+}
+
+/// Pointer to the effective settings block, `u32[7]`: background,
+/// clouds, waves, sounds (each 0/1), num_days, introduction, start_time.
+/// Rebuilds on every call; read it before issuing another ABI call.
+#[no_mangle]
+pub extern "C" fn antics_settings_ptr() -> u32 {
+    let Some(state) = state().as_mut() else {
+        return 0;
+    };
+    let settings = state.runtime.settings();
+    state.settings_staging = [
+        settings.background as u32,
+        settings.clouds as u32,
+        settings.waves as u32,
+        settings.sounds as u32,
+        settings.num_days as u32,
+        settings.introduction as u32,
+        settings.start_time as u32,
+    ];
+    debug_assert_eq!(state.settings_staging.len(), SETTINGS_SLOTS);
+    state.settings_staging.as_ptr() as u32
 }
 
 /// Run the startup sequence (palette, intro background, actor
@@ -183,6 +259,7 @@ pub extern "C" fn antics_init(
         runtime,
         date,
         hm,
+        waves,
         ..
     } = state;
     let wall = WallClock {
@@ -190,7 +267,10 @@ pub extern "C" fn antics_init(
         date: *date,
         hm: *hm,
     };
-    let source = ArchiveSource(&*archive);
+    let source = PreviewSource {
+        archive: &*archive,
+        waves: &*waves,
+    };
     match runtime.init(&source, &wall) {
         Ok(()) => 0,
         Err(error) => runtime_code(error),
@@ -210,6 +290,7 @@ pub extern "C" fn antics_tick(now_ms: u32) -> u32 {
         runtime,
         date,
         hm,
+        waves,
         ..
     } = state;
     let wall = WallClock {
@@ -217,7 +298,10 @@ pub extern "C" fn antics_tick(now_ms: u32) -> u32 {
         date: *date,
         hm: *hm,
     };
-    let source = ArchiveSource(&*archive);
+    let source = PreviewSource {
+        archive: &*archive,
+        waves: &*waves,
+    };
     match runtime.tick(&source, &wall) {
         Ok(flags) => flags,
         Err(error) => TICK_ERROR | runtime_code(error).unsigned_abs(),

@@ -787,6 +787,10 @@ impl Runtime {
         &mut self.render
     }
 
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
     pub fn settings_mut(&mut self) -> &mut Settings {
         &mut self.settings
     }

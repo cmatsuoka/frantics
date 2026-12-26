@@ -3,7 +3,7 @@ WASM := target/$(TARGET)/release/antics_wasm.wasm
 STATIC := crates/wasm/static
 OPT_WASM := $(STATIC)/antics.wasm
 
-.PHONY: build opt serve preview size test clean
+.PHONY: build opt serve preview size test smoke clean
 
 build:
 	cargo build --release --target $(TARGET) -p antics-wasm
@@ -26,6 +26,10 @@ size: opt
 
 test:
 	cargo test -p antics-assets -p antics-runtime
+
+smoke: opt
+	@test -d ../castaway/local/resources/wave || python3 ../castaway/tools/extract_waves.py
+	node crates/wasm/smoke.mjs
 
 clean:
 	cargo clean
