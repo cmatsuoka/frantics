@@ -5,20 +5,23 @@
 <link rel="icon" href="data:,">
 <title>Antics — show preview</title>
 <style>
-  html, body { margin: 0; background: #111; color: #ddd; font: 13px system-ui, sans-serif; }
-  #screen { display: block; width: 100vw; height: 100vh; object-fit: contain; image-rendering: pixelated; }
-  #hud { position: fixed; top: 8px; left: 8px; display: flex; flex-direction: column; gap: 6px;
-         padding: 8px; background: rgba(0,0,0,0.65); border-radius: 6px; max-width: 90vw; }
-  #buttons { display: flex; flex-wrap: wrap; gap: 4px; }
-  button { font: inherit; padding: 3px 7px; }
+  html, body { height: 100%; margin: 0; background: #111; color: #ddd;
+               font: 13px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  #screen { display: block; width: 100%; flex: 1 1 auto; min-height: 0;
+            object-fit: contain; image-rendering: pixelated; background: #000; }
+  #hud { display: flex; flex-direction: column; gap: 2px; padding: 4px 8px;
+         flex: 0 0 auto; min-width: 0; }
+  #status, #names { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #status { opacity: 0.8; }
+  #names { opacity: 0.7; min-height: 1.2em; }
 </style>
 </head>
 <body>
 <canvas id="screen"></canvas>
 <div id="hud">
-  <div id="buttons"></div>
   <div id="status">loading…</div>
+  <div id="names"></div>
 </div>
 <script type="module" src="main.js"></script>
 </body>

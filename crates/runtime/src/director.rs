@@ -1,3 +1,4 @@
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use antics_assets::bmp::{BitmapSet, Frame};
@@ -874,6 +875,42 @@ impl Runtime {
     pub fn last_layout(&self) -> Option<&SceneLayout> {
         self.ambient.last_layout()
     }
+
+    pub fn resource_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let gag_running = self.record_running()
+            && self
+                .current_record()
+                .is_some_and(|record| record.type_id != BARE_SCENE_CHANGE);
+        if gag_running {
+            if let Some(name) = self.gag_registry.active_name() {
+                push_unique_name(&mut names, name);
+            }
+            let engine = self.gag_registry.engine();
+            for label in engine.active_sequence_labels() {
+                push_unique_name(&mut names, label);
+            }
+            if let Some(file) = engine.active_file() {
+                push_unique_name(&mut names, file);
+            }
+            for name in engine.active_object_names() {
+                push_unique_name(&mut names, name);
+            }
+        }
+        if let Some(crate::ambient::Backdrop::Movie(name)) =
+            self.ambient.last_layout().map(|layout| &layout.backdrop)
+        {
+            push_unique_name(&mut names, name.as_bytes());
+        }
+        names
+    }
+}
+
+fn push_unique_name(names: &mut Vec<String>, bytes: &[u8]) {
+    let name = String::from_utf8_lossy(bytes);
+    if !name.is_empty() && !names.iter().any(|existing| existing.as_str() == name.as_ref()) {
+        names.push(name.into_owned());
+    }
 }
 
 #[cfg(test)]
@@ -1239,6 +1276,86 @@ mod tests {
                 "restored region published on the next flush (row {row})"
             );
         }
+    }
+
+    fn movie_backdrop(runtime: &Runtime) -> String {
+        match &runtime.last_layout().expect("scene laid out").backdrop {
+            Backdrop::Movie(name) => name.clone(),
+            Backdrop::Solid => panic!("expected a movie backdrop"),
+        }
+    }
+
+    #[test]
+    fn resource_names_include_running_gag_and_movie_backdrop() {
+        let (archive, mut wall, mut runtime) = boot();
+        let source = TestSource(&archive);
+        advance(&mut runtime, &source, &mut wall, 50);
+
+        let names = runtime.resource_names();
+        let backdrop = movie_backdrop(&runtime);
+        assert!(names.iter().any(|name| name == &backdrop));
+        let gag = runtime
+            .gag_registry
+            .active_name()
+            .expect("running gag has an active registry entry");
+        let gag = String::from_utf8_lossy(gag).into_owned();
+        assert!(names.iter().any(|name| name == &gag));
+        assert!(names.iter().all(|name| !name.is_empty()));
+        let mut unique = names.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "resource names are unique");
+    }
+
+    #[test]
+    fn resource_names_omit_gag_details_on_a_bare_scene_change() {
+        let (archive, mut wall, mut runtime) = boot();
+        let source = TestSource(&archive);
+        advance(&mut runtime, &source, &mut wall, 50);
+
+        let playlist = runtime.playlist().to_vec();
+        let target = playlist
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(index, &recipe)| {
+                runtime
+                    .record(recipe)
+                    .filter(|record| record.type_id == BARE_SCENE_CHANGE)
+                    .map(|_| index)
+            })
+            .expect("playlist has a bare scene change");
+        let mut ticks = 0;
+        while !(runtime.cursor() == target && runtime.record_running()) && ticks < 8_000 {
+            advance(&mut runtime, &source, &mut wall, 50);
+            ticks += 1;
+        }
+        assert_eq!(runtime.cursor(), target);
+        assert!(runtime.record_running());
+
+        let gag = runtime
+            .gag_registry
+            .active_name()
+            .expect("previous gag entry stays registered")
+            .to_vec();
+        let gag = String::from_utf8_lossy(&gag).into_owned();
+        let names = runtime.resource_names();
+        assert!(!names.iter().any(|name| name == &gag));
+        let backdrop = movie_backdrop(&runtime);
+        assert!(names.iter().any(|name| name == &backdrop));
+    }
+
+    #[test]
+    fn push_unique_name_skips_duplicates_and_empties() {
+        let mut names = Vec::new();
+        push_unique_name(&mut names, b"ALPHA");
+        push_unique_name(&mut names, b"");
+        push_unique_name(&mut names, b"BETA");
+        push_unique_name(&mut names, b"ALPHA");
+        assert_eq!(
+            names,
+            vec![String::from("ALPHA"), String::from("BETA")]
+        );
     }
 
     #[test]

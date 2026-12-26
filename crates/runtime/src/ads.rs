@@ -41,6 +41,10 @@ impl GagSprite {
         }
     }
 
+    fn is_active(&self) -> bool {
+        self.node.node_type != 6 && matches!(self.node.play_state, 1 | 2 | 3 | 5)
+    }
+
     pub fn reset(&mut self) {
         let node = &mut self.node;
         node.current_page = node.base_page;
@@ -144,6 +148,7 @@ struct GagSlot {
     sprites: Vec<GagSprite>,
     order: Vec<usize>,
     raw_sequences: Vec<(u16, Vec<AdsItem>)>,
+    labels: Vec<Vec<u8>>,
     sequences: Vec<Sequence>,
     states: Vec<u16>,
     override_entries: Vec<u16>,
@@ -179,6 +184,11 @@ impl GagSlot {
             objects.push(object);
         }
         let mut raw_sequences = Vec::with_capacity(sequences.len().min(MAX_SEQUENCES));
+        let labels: Vec<Vec<u8>> = tags
+            .iter()
+            .take(MAX_SEQUENCES)
+            .map(|(_, label)| label.clone())
+            .collect();
         for (index, sequence) in sequences.into_iter().take(MAX_SEQUENCES).enumerate() {
             let id = tags
                 .get(index)
@@ -196,6 +206,7 @@ impl GagSlot {
             sprites,
             order,
             raw_sequences,
+            labels,
             sequences: Vec::new(),
             states: Vec::new(),
             override_entries: Vec::new(),
@@ -760,6 +771,42 @@ impl AdsEngine {
         self.active_slot
     }
 
+    pub fn active_sequence_labels(&self) -> Vec<&[u8]> {
+        let Some(slot) = self.active_slot_ref() else {
+            return Vec::new();
+        };
+        slot.labels
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                slot.states
+                    .get(*index)
+                    .is_some_and(|state| state & !SETUP_BIT == 1)
+            })
+            .map(|(_, label)| label.as_slice())
+            .collect()
+    }
+
+    pub fn active_object_names(&self) -> Vec<&[u8]> {
+        let Some(slot) = self.active_slot_ref() else {
+            return Vec::new();
+        };
+        slot.objects
+            .objects()
+            .iter()
+            .filter(|object| {
+                slot.sprites.iter().any(|sprite| {
+                    sprite.node.object_key == object.key && sprite.is_active()
+                })
+            })
+            .map(|object| object.name.as_slice())
+            .collect()
+    }
+
+    pub fn active_file(&self) -> Option<&[u8]> {
+        self.ttm_state.active_file.as_deref()
+    }
+
     pub fn dispose(&mut self, handle: u16) {
         let Some(slot_index) = handle.checked_sub(1).map(|value| value as usize) else {
             return;
@@ -865,7 +912,7 @@ impl AdsEngine {
             sprite.node.last_armed = -1;
             let kind = sprite.node.node_type;
             let sprite_type = sprite.node.play_state;
-            if kind == 6 || !matches!(sprite_type, 1 | 2 | 3 | 5) {
+            if !sprite.is_active() {
                 if kind != 6 && kind != 5 && sprite_type == 4 {
                     sprite.node.play_state = 0;
                 }
@@ -998,6 +1045,14 @@ impl GagRegistry {
             .and_then(|entry| entry.handle)
     }
 
+    pub fn active_name(&self) -> Option<&[u8]> {
+        let id = self.active_type?;
+        self.entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.name.as_slice())
+    }
+
     pub fn resolve(&mut self, type_id: u8, source: &dyn AssetSource) -> Option<u16> {
         let type_key = u16::from(type_id);
         if self.active_type != Some(type_key) {
@@ -1098,6 +1153,7 @@ mod tests {
             objects: ObjectRegistry::new(),
             sprites: vec![GagSprite::new(1, 1, 0), GagSprite::new(1, 2, 0)],
             order: vec![0, 1],
+            labels: Vec::new(),
             raw_sequences: vec![
                 (
                     1,
@@ -1215,6 +1271,63 @@ mod tests {
         assert!(engine.done(1));
         engine.slots[0].as_mut().unwrap().sprites[0].node.marker = true;
         assert!(!engine.done(1));
+    }
+
+    #[test]
+    fn active_sequence_labels_follow_the_running_state() {
+        let mut slot = synthetic_slot();
+        slot.labels = vec![b"ONE".to_vec(), b"TWO".to_vec()];
+        let mut engine = AdsEngine::new();
+        engine.slots[0] = Some(slot);
+        engine.active_slot = Some(0);
+        assert!(engine.active_sequence_labels().is_empty());
+        {
+            let slot = engine.slots[0].as_mut().unwrap();
+            slot.states[0] = SETUP_BIT | 1;
+            slot.states[1] = 2;
+        }
+        assert_eq!(engine.active_sequence_labels(), vec![&b"ONE"[..]]);
+        engine.slots[0].as_mut().unwrap().states[1] = SETUP_BIT | 1;
+        assert_eq!(
+            engine.active_sequence_labels(),
+            vec![&b"ONE"[..], &b"TWO"[..]]
+        );
+    }
+
+    #[test]
+    fn active_object_names_only_include_objects_with_live_sprites() {
+        let mut slot = synthetic_slot();
+        slot.objects = ObjectRegistry::new();
+        for (key, name) in [
+            (1, &b"ONE.TTM"[..]),
+            (2, &b"TWO.TTM"[..]),
+            (3, &b"THREE.TTM"[..]),
+            (4, &b"FOUR.TTM"[..]),
+            (5, &b"FIVE.TTM"[..]),
+        ] {
+            slot.objects
+                .push(TtmObject::from_pages(key, name, 0, Vec::new()));
+        }
+        slot.sprites = vec![
+            GagSprite::new(1, 0, 0),
+            GagSprite::new(2, 0, 0),
+            GagSprite::new(3, 0, 0),
+            GagSprite::new(5, 0, 0),
+        ];
+        slot.order = (0..slot.sprites.len()).collect();
+        slot.sprites[0].node.play_state = 1;
+        slot.sprites[1].node.play_state = 4;
+        slot.sprites[2].node.node_type = 6;
+        slot.sprites[2].node.play_state = 5;
+        slot.sprites[3].node.node_type = 5;
+        slot.sprites[3].node.play_state = 3;
+        let mut engine = AdsEngine::new();
+        engine.slots[0] = Some(slot);
+        engine.active_slot = Some(0);
+        assert_eq!(
+            engine.active_object_names(),
+            vec![&b"ONE.TTM"[..], &b"FIVE.TTM"[..]]
+        );
     }
 
     #[test]

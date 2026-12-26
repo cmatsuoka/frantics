@@ -44,6 +44,7 @@ struct PreviewState {
     waves: [Vec<u8>; WAVE_SLOTS],
     dirty_staging: Vec<u16>,
     debug_staging: Vec<u32>,
+    names_staging: Vec<u8>,
     settings_staging: [u32; SETTINGS_SLOTS],
 }
 
@@ -178,6 +179,7 @@ pub extern "C" fn antics_set_archive(
         waves: core::array::from_fn(|_| Vec::new()),
         dirty_staging: Vec::new(),
         debug_staging: Vec::new(),
+        names_staging: Vec::new(),
         settings_staging: [0; SETTINGS_SLOTS],
     });
     0
@@ -478,6 +480,33 @@ pub extern "C" fn antics_debug_ptr() -> u32 {
     state.debug_staging.clear();
     state.debug_staging.extend_from_slice(&block);
     state.debug_staging.as_ptr() as u32
+}
+
+/// Pointer to the newline-separated UTF-8 names of the resources currently
+/// in use (active gag, sequences, files, objects and backdrop). Rebuilds on
+/// every call; read it before issuing another ABI call.
+#[no_mangle]
+pub extern "C" fn antics_names_ptr() -> u32 {
+    let Some(state) = state().as_mut() else {
+        return 0;
+    };
+    state.names_staging.clear();
+    for name in state.runtime.resource_names() {
+        if !state.names_staging.is_empty() {
+            state.names_staging.push(b'\n');
+        }
+        state.names_staging.extend_from_slice(name.as_bytes());
+    }
+    state.names_staging.as_ptr() as u32
+}
+
+/// Length in bytes of the buffer returned by [`antics_names_ptr`].
+#[no_mangle]
+pub extern "C" fn antics_names_len() -> u32 {
+    match state().as_ref() {
+        Some(state) => state.names_staging.len() as u32,
+        None => 0,
+    }
 }
 
 /// Allocate `len` bytes in wasm linear memory for host uploads.

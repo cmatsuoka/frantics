@@ -1,12 +1,5 @@
 import { Presenter } from "./canvas.js";
 
-// Preview-only list of shipped scene records; the runtime will discover
-// content through the archive/tables rather than this hardcoded list.
-const SCR_RECORDS = [
-  "NIGHT.SCR", "OCEAN00.SCR", "OCEAN01.SCR", "OCEAN02.SCR", "INTRO.SCR",
-  "JOFFICE.SCR", "ISLAND2.SCR", "ISLETEMP.SCR", "THEEND.SCR", "SUZBEACH.SCR",
-];
-
 // Layout of the u32 execution status block from antics_debug_ptr().
 const DBG = {
   SCENE: 0, BAND: 1, BASE: 2, PENDING: 3, CURSOR: 4, LEN: 5, TYPE: 6,
@@ -21,8 +14,9 @@ const HUD_INTERVAL_MS = 250;
 const MAX_STEP_MS = 100;
 
 const statusEl = document.getElementById("status");
-const buttonsEl = document.getElementById("buttons");
+const namesEl = document.getElementById("names");
 const presenter = new Presenter(document.getElementById("screen"));
+const decoder = new TextDecoder();
 
 let wasm = null;
 let memory = null;
@@ -31,11 +25,6 @@ let rafHandle = 0;
 let virtualNow = 0;
 let lastReal = 0;
 let lastHud = 0;
-
-const runButton = document.createElement("button");
-runButton.textContent = "run";
-runButton.addEventListener("click", () => (running ? stopRun() : startRun()));
-buttonsEl.appendChild(runButton);
 
 function setStatus(text) {
   statusEl.textContent = text;
@@ -62,17 +51,6 @@ function upload(wasm, memory, bytes) {
   return ptr;
 }
 
-// Pass a UTF-8 record name to a wasm function that takes (ptr, len).
-function callName(wasm, memory, fn, name) {
-  const bytes = new TextEncoder().encode(name);
-  const ptr = upload(wasm, memory, bytes);
-  try {
-    return fn(ptr, bytes.length);
-  } finally {
-    wasm.antics_free(ptr, bytes.length);
-  }
-}
-
 // Present only when the runtime marked dirty rects since the last frame.
 function present(wasm, memory) {
   if (wasm.antics_dirty_count() === 0) return;
@@ -88,8 +66,19 @@ function present(wasm, memory) {
 
 function recordLabel(type) {
   if (type === 0xff) return "scene change";
-  if (type >= 0x65 && type <= 0x6f) return `gag 0x${type.toString(16)} (stub)`;
+  if (type >= 0x65 && type <= 0x6f) return `gag 0x${type.toString(16)}`;
   return "unknown";
+}
+
+function updateNames() {
+  const ptr = wasm.antics_names_ptr();
+  const len = wasm.antics_names_len();
+  if (len === 0) {
+    namesEl.textContent = "";
+    return;
+  }
+  const bytes = new Uint8Array(memory.buffer, ptr, len);
+  namesEl.textContent = decoder.decode(bytes).split("\n").join(" | ");
 }
 
 function updateHud() {
@@ -97,6 +86,7 @@ function updateHud() {
   const len = dbg[DBG.LEN];
   if (len === 0) {
     setStatus("building first playlist…");
+    updateNames();
     return;
   }
   const pending = dbg[DBG.PENDING] | 0;
@@ -110,6 +100,7 @@ function updateHud() {
     `shows ${dbg[DBG.REBUILDS]}`,
   ];
   setStatus(parts.filter(Boolean).join(" | "));
+  updateNames();
 }
 
 function frame(real) {
@@ -135,14 +126,12 @@ function startRun() {
   if (running) return;
   running = true;
   lastReal = performance.now();
-  runButton.textContent = "pause";
   rafHandle = requestAnimationFrame(frame);
 }
 
 function stopRun() {
   running = false;
   cancelAnimationFrame(rafHandle);
-  runButton.textContent = "run";
 }
 
 async function main() {
@@ -171,26 +160,6 @@ async function main() {
     date.getHours(), date.getMinutes(),
   );
   if (code !== 0) throw new Error(`init failed: ${code}`);
-
-  for (const name of SCR_RECORDS) {
-    const button = document.createElement("button");
-    button.textContent = name.replace(".SCR", "");
-    button.addEventListener("click", () => {
-      stopRun();
-      try {
-        const result = callName(wasm, memory, (p, n) => wasm.antics_draw_scr(p, n), name);
-        if (result !== 0) {
-          setStatus(`${name}: error ${result}`);
-          return;
-        }
-        present(wasm, memory);
-        setStatus(`${name} — paused inspection; press run to resume the show`);
-      } catch (error) {
-        setStatus(`${name}: ${error.message}`);
-      }
-    });
-    buttonsEl.appendChild(button);
-  }
 
   updateHud();
   startRun();
