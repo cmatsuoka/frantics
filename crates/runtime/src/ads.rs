@@ -177,28 +177,27 @@ impl GagSlot {
             let name_str = core::str::from_utf8(&name).ok()?;
             let payload = source.load(name_str)?;
             let object = TtmObject::parse(key, &name, payload).ok()?;
-            let registrations: Vec<_> = object.spawns().to_vec();
-            for spawn in registrations {
+            for spawn in object.spawns() {
                 sprites.push(GagSprite::new(spawn.key, spawn.id, i32::from(spawn.page)));
             }
             objects.push(object);
         }
         let mut raw_sequences = Vec::with_capacity(sequences.len().min(MAX_SEQUENCES));
-        let labels: Vec<Vec<u8>> = tags
-            .iter()
-            .take(MAX_SEQUENCES)
-            .map(|(_, label)| label.clone())
-            .collect();
+        let mut labels = Vec::with_capacity(tags.len().min(MAX_SEQUENCES));
+        let mut tags = tags.into_iter();
         for (index, sequence) in sequences.into_iter().take(MAX_SEQUENCES).enumerate() {
-            let id = tags
-                .get(index)
-                .map(|(id, _)| *id)
-                .unwrap_or(if index == 0 { 1 } else { 0 });
+            let (id, label) = match tags.next() {
+                Some((id, label)) => (id, Some(label)),
+                None => (if index == 0 { 1 } else { 0 }, None),
+            };
             let mut items = sequence;
             if id != 1 && !items.is_empty() {
                 items.remove(0);
             }
             raw_sequences.push((id, items));
+            if let Some(label) = label {
+                labels.push(label);
+            }
         }
         let order = (0..sprites.len()).collect();
         Some(Self {
@@ -771,36 +770,34 @@ impl AdsEngine {
         self.active_slot
     }
 
-    pub fn active_sequence_labels(&self) -> Vec<&[u8]> {
-        let Some(slot) = self.active_slot_ref() else {
-            return Vec::new();
-        };
-        slot.labels
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| {
-                slot.states
-                    .get(*index)
-                    .is_some_and(|state| state & !SETUP_BIT == 1)
-            })
-            .map(|(_, label)| label.as_slice())
-            .collect()
+    pub fn active_sequence_labels(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        self.active_slot_ref().into_iter().flat_map(|slot| {
+            slot.labels
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, label)| {
+                    slot.states
+                        .get(index)
+                        .is_some_and(|state| state & !SETUP_BIT == 1)
+                        .then_some(label.as_slice())
+                })
+        })
     }
 
-    pub fn active_object_names(&self) -> Vec<&[u8]> {
-        let Some(slot) = self.active_slot_ref() else {
-            return Vec::new();
-        };
-        slot.objects
-            .objects()
-            .iter()
-            .filter(|object| {
-                slot.sprites.iter().any(|sprite| {
-                    sprite.node.object_key == object.key && sprite.is_active()
+    pub fn active_object_names(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        self.active_slot_ref().into_iter().flat_map(|slot| {
+            slot.objects
+                .objects()
+                .iter()
+                .filter_map(move |object| {
+                    slot.sprites
+                        .iter()
+                        .any(|sprite| {
+                            sprite.node.object_key == object.key && sprite.is_active()
+                        })
+                        .then_some(object.name.as_slice())
                 })
-            })
-            .map(|object| object.name.as_slice())
-            .collect()
+        })
     }
 
     pub fn active_file(&self) -> Option<&[u8]> {
@@ -1039,18 +1036,17 @@ impl GagRegistry {
         &mut self.engine
     }
 
+    fn active_entry(&self) -> Option<&GagTypeEntry> {
+        let id = self.active_type?;
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+
     pub fn active_handle(&self) -> Option<u16> {
-        self.active_type
-            .and_then(|id| self.entries.iter().find(|entry| entry.id == id))
-            .and_then(|entry| entry.handle)
+        self.active_entry().and_then(|entry| entry.handle)
     }
 
     pub fn active_name(&self) -> Option<&[u8]> {
-        let id = self.active_type?;
-        self.entries
-            .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| entry.name.as_slice())
+        self.active_entry().map(|entry| entry.name.as_slice())
     }
 
     pub fn resolve(&mut self, type_id: u8, source: &dyn AssetSource) -> Option<u16> {
@@ -1280,16 +1276,19 @@ mod tests {
         let mut engine = AdsEngine::new();
         engine.slots[0] = Some(slot);
         engine.active_slot = Some(0);
-        assert!(engine.active_sequence_labels().is_empty());
+        assert_eq!(engine.active_sequence_labels().count(), 0);
         {
             let slot = engine.slots[0].as_mut().unwrap();
             slot.states[0] = SETUP_BIT | 1;
             slot.states[1] = 2;
         }
-        assert_eq!(engine.active_sequence_labels(), vec![&b"ONE"[..]]);
+        assert_eq!(
+            engine.active_sequence_labels().collect::<Vec<_>>(),
+            vec![&b"ONE"[..]]
+        );
         engine.slots[0].as_mut().unwrap().states[1] = SETUP_BIT | 1;
         assert_eq!(
-            engine.active_sequence_labels(),
+            engine.active_sequence_labels().collect::<Vec<_>>(),
             vec![&b"ONE"[..], &b"TWO"[..]]
         );
     }
@@ -1325,7 +1324,7 @@ mod tests {
         engine.slots[0] = Some(slot);
         engine.active_slot = Some(0);
         assert_eq!(
-            engine.active_object_names(),
+            engine.active_object_names().collect::<Vec<_>>(),
             vec![&b"ONE.TTM"[..], &b"FIVE.TTM"[..]]
         );
     }

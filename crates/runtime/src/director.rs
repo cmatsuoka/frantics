@@ -846,9 +846,7 @@ impl Runtime {
     }
 
     pub fn record_running(&self) -> bool {
-        self.scheduler
-            .current_record()
-            .and_then(|index| self.scheduler.recipe(index))
+        self.current_record()
             .is_some_and(|record| !record.is_armed())
     }
 
@@ -878,10 +876,9 @@ impl Runtime {
 
     pub fn resource_names(&self) -> Vec<String> {
         let mut names = Vec::new();
-        let gag_running = self.record_running()
-            && self
-                .current_record()
-                .is_some_and(|record| record.type_id != BARE_SCENE_CHANGE);
+        let gag_running = self
+            .current_record()
+            .is_some_and(|record| !record.is_armed() && record.type_id != BARE_SCENE_CHANGE);
         if gag_running {
             if let Some(name) = self.gag_registry.active_name() {
                 push_unique_name(&mut names, name);
@@ -907,8 +904,11 @@ impl Runtime {
 }
 
 fn push_unique_name(names: &mut Vec<String>, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
     let name = String::from_utf8_lossy(bytes);
-    if !name.is_empty() && !names.iter().any(|existing| existing.as_str() == name.as_ref()) {
+    if !names.iter().any(|existing| existing.as_str() == name.as_ref()) {
         names.push(name.into_owned());
     }
 }

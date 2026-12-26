@@ -25,6 +25,7 @@ let rafHandle = 0;
 let virtualNow = 0;
 let lastReal = 0;
 let lastHud = 0;
+let lastNameText = "";
 
 function setStatus(text) {
   statusEl.textContent = text;
@@ -73,12 +74,15 @@ function recordLabel(type) {
 function updateNames() {
   const ptr = wasm.antics_names_ptr();
   const len = wasm.antics_names_len();
-  if (len === 0) {
-    namesEl.textContent = "";
-    return;
+  let text = "";
+  if (len !== 0) {
+    const bytes = new Uint8Array(memory.buffer, ptr, len);
+    text = decoder.decode(bytes).replaceAll("\n", " | ");
   }
-  const bytes = new Uint8Array(memory.buffer, ptr, len);
-  namesEl.textContent = decoder.decode(bytes).split("\n").join(" | ");
+  if (text !== lastNameText) {
+    lastNameText = text;
+    namesEl.textContent = text;
+  }
 }
 
 function updateHud() {
@@ -86,20 +90,19 @@ function updateHud() {
   const len = dbg[DBG.LEN];
   if (len === 0) {
     setStatus("building first playlist…");
-    updateNames();
-    return;
+  } else {
+    const pending = dbg[DBG.PENDING] | 0;
+    const parts = [
+      `scene ${dbg[DBG.SCENE]} band ${dbg[DBG.BAND]}`,
+      `record ${dbg[DBG.CURSOR] + 1}/${len} ${recordLabel(dbg[DBG.TYPE])} ` +
+        (dbg[DBG.RUNNING] ? "running" : "waiting"),
+      `frame ${dbg[DBG.FRAME]} cooldown ${dbg[DBG.COOLDOWN]}`,
+      dbg[DBG.WIPE] ? "wipe active" : null,
+      pending >= 0 ? `band → ${pending}` : null,
+      `shows ${dbg[DBG.REBUILDS]}`,
+    ];
+    setStatus(parts.filter(Boolean).join(" | "));
   }
-  const pending = dbg[DBG.PENDING] | 0;
-  const parts = [
-    `scene ${dbg[DBG.SCENE]} band ${dbg[DBG.BAND]}`,
-    `record ${dbg[DBG.CURSOR] + 1}/${len} ${recordLabel(dbg[DBG.TYPE])} ` +
-      (dbg[DBG.RUNNING] ? "running" : "waiting"),
-    `frame ${dbg[DBG.FRAME]} cooldown ${dbg[DBG.COOLDOWN]}`,
-    dbg[DBG.WIPE] ? "wipe active" : null,
-    pending >= 0 ? `band → ${pending}` : null,
-    `shows ${dbg[DBG.REBUILDS]}`,
-  ];
-  setStatus(parts.filter(Boolean).join(" | "));
   updateNames();
 }
 
