@@ -266,36 +266,9 @@ impl TtmHost for DirectorHost<'_> {
         if radius < 0 {
             return;
         }
-        let mut points = Vec::new();
-        let mut y = -radius;
-        let mut x = 0;
-        let mut err = 2 - 2 * radius;
-        while x <= 0 {
-            if filled {
-                for px in -x..=x {
-                    points.push((cx + px, cy + y));
-                    points.push((cx + px, cy - y));
-                }
-            } else {
-                points.push((cx - x, cy + y));
-                points.push((cx + x, cy + y));
-                points.push((cx - x, cy - y));
-                points.push((cx + x, cy - y));
-            }
-            let e2 = err;
-            if e2 <= y {
-                y += 1;
-                err += y * 2 + 1;
-            }
-            if e2 >= x || err > y {
-                x += 1;
-                err += x * 2 + 1;
-            }
-        }
-        if !points.is_empty() {
-            if let Some(rect) = self.paint_pixels(points, if filled { fill_color } else { color }) {
-                self.present_shape(rect);
-            }
+        let points = ellipse_points(cx, cy, radius, filled);
+        if let Some(rect) = self.paint_pixels(points, if filled { fill_color } else { color }) {
+            self.present_shape(rect);
         }
     }
 
@@ -394,6 +367,35 @@ impl<'a> DirectorHost<'a> {
             0,
         );
     }
+}
+
+fn ellipse_points(cx: i32, cy: i32, radius: i32, filled: bool) -> Vec<(i32, i32)> {
+    let mut points = Vec::new();
+    if radius < 0 {
+        return points;
+    }
+    let r2 = radius as i64 * radius as i64;
+    for dy in -radius..=radius {
+        let dx = (r2 - dy as i64 * dy as i64).isqrt() as i32;
+        if filled {
+            for px in cx - dx..=cx + dx {
+                points.push((px, cy + dy));
+            }
+        } else {
+            points.push((cx - dx, cy + dy));
+            points.push((cx + dx, cy + dy));
+        }
+    }
+    if !filled {
+        // Transposed pass: near the top/bottom the row pass jumps several
+        // pixels sideways; column extrema keep the outline closed there.
+        for dx in -radius..=radius {
+            let dy = (r2 - dx as i64 * dx as i64).isqrt() as i32;
+            points.push((cx + dx, cy - dy));
+            points.push((cx + dx, cy + dy));
+        }
+    }
+    points
 }
 
 struct Driver<'a> {
@@ -1650,5 +1652,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn filled_ellipse_covers_full_rows_not_just_the_center_column() {
+        for radius in [1, 3, 8, 16] {
+            let points = ellipse_points(0, 0, radius, true);
+            let set: std::collections::BTreeSet<(i32, i32)> = points.iter().copied().collect();
+            let mut columns = std::collections::BTreeSet::new();
+            for dy in -radius..=radius {
+                let dx = (radius * radius - dy * dy).isqrt();
+                let row: Vec<i32> = points
+                    .iter()
+                    .filter(|&&(_, y)| y == dy)
+                    .map(|&(x, _)| x)
+                    .collect();
+                let expected: Vec<i32> = (-dx..=dx).collect();
+                assert_eq!(row, expected, "radius {radius}, row {dy}");
+                columns.extend(expected);
+            }
+            assert!(
+                columns.len() > 1,
+                "radius {radius}: more than the center column exists"
+            );
+            let center_row: Vec<i32> = points
+                .iter()
+                .filter(|&&(_, y)| y == 0)
+                .map(|&(x, _)| x)
+                .collect();
+            assert_eq!(
+                center_row,
+                (-radius..=radius).collect::<Vec<i32>>(),
+                "radius {radius}: the widest row spans the full diameter"
+            );
+            for &(x, y) in &points {
+                assert!(set.contains(&(-x, y)) && set.contains(&(x, -y)));
+            }
+            let ideal = core::f64::consts::PI * (radius * radius) as f64;
+            let count = points.len() as f64;
+            assert!(
+                (count - ideal).abs() <= 10.0 * radius as f64 + 10.0,
+                "radius {radius}: {count} pixels vs ideal disk area {ideal}"
+            );
+        }
+    }
+
+    #[test]
+    fn filled_ellipse_translates_with_its_center() {
+        for radius in [1, 8] {
+            let origin = ellipse_points(0, 0, radius, true);
+            let shifted: Vec<(i32, i32)> = ellipse_points(100, -20, radius, true)
+                .iter()
+                .map(|&(x, y)| (x - 100, y + 20))
+                .collect();
+            assert_eq!(shifted, origin, "radius {radius}");
+        }
+    }
+
+    #[test]
+    fn unfilled_ellipse_outline_forms_a_closed_ring() {
+        for radius in [1, 3, 8, 16] {
+            let points = ellipse_points(0, 0, radius, false);
+            assert!(!points.is_empty());
+            let set: std::collections::BTreeSet<(i32, i32)> = points.iter().copied().collect();
+            assert!(set.contains(&(radius, 0)) && set.contains(&(-radius, 0)));
+            assert!(set.contains(&(0, radius)) && set.contains(&(0, -radius)));
+            for offset in -radius..=radius {
+                assert!(
+                    set.iter().any(|&(_, y)| y == offset),
+                    "radius {radius}: row {offset} covered"
+                );
+                assert!(
+                    set.iter().any(|&(x, _)| x == offset),
+                    "radius {radius}: column {offset} covered"
+                );
+            }
+            for &(x, y) in &points {
+                let distance = x * x + y * y;
+                assert!(distance <= radius * radius, "point ({x},{y}) outside");
+                assert!(
+                    distance > radius * radius - 2 * radius - 1,
+                    "point ({x},{y}) strays from the boundary"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn degenerate_ellipse_radii_draw_a_single_center_pixel() {
+        assert_eq!(ellipse_points(7, -3, 0, true), [(7, -3)]);
+        let outline = ellipse_points(7, -3, 0, false);
+        assert!(!outline.is_empty());
+        assert!(outline.iter().all(|&point| point == (7, -3)));
+        assert!(ellipse_points(0, 0, -1, true).is_empty());
+        assert!(ellipse_points(0, 0, -1, false).is_empty());
     }
 }
