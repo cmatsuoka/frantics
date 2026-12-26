@@ -846,18 +846,21 @@ impl Ambient {
                         .frames
                         .get(id)
                         .map(|frame| (frame.width as i32, frame.height as i32));
-                    let (x, y) =
-                        spawn_position(rng, 0, 1, 0x280, 0x8B, frame_dims).unwrap_or((0, 0));
+                    let spawned = spawn_position(rng, 0, 1, 0x280, 0x8B, frame_dims);
                     let period = (rng.next_u16() % 5) as u16 + 6;
                     let phase = rng.next_u16() % period;
-                    slot = DrifterSlot {
-                        active: x != 0 || y != 0,
-                        x,
-                        y,
-                        kind: kind as u8,
-                        period,
-                        countdown: phase,
-                    };
+                    if let Some((x, y)) = spawned {
+                        slot = DrifterSlot {
+                            active: x != 0 || y != 0,
+                            x,
+                            y,
+                            kind: kind as u8,
+                            period,
+                            countdown: phase,
+                        };
+                    } else if let Some(budget) = self.drifter_budgets.get_mut(kind) {
+                        *budget = budget.saturating_add(1);
+                    }
                 }
             }
             self.drifters[index] = slot;
@@ -1458,16 +1461,26 @@ impl Ambient {
                 .get(id)
                 .map(|frame| (frame.width as i32, frame.height as i32));
             let base_x = if self.wind == 1 { -1000 } else { scene_width };
-            let (x, y) = spawn_position(rng, base_x, 1, 1000, 0x8B, frame_dims).unwrap_or((0, 0));
+            let spawned = spawn_position(rng, base_x, 1, 1000, 0x8B, frame_dims);
             let period = (rng.next_u16() % 5) as u16 + 6;
-            self.drifters[index] = DrifterSlot {
-                active: x != 0 || y != 0,
-                x,
-                y,
-                kind: kind as u8,
-                period,
-                countdown: 0,
-            };
+            match spawned {
+                Some((x, y)) => {
+                    self.drifters[index] = DrifterSlot {
+                        active: x != 0 || y != 0,
+                        x,
+                        y,
+                        kind: kind as u8,
+                        period,
+                        countdown: 0,
+                    };
+                }
+                None => {
+                    self.drifters[index] = DrifterSlot::default();
+                    if let Some(budget) = self.drifter_budgets.get_mut(kind) {
+                        *budget = budget.saturating_add(1);
+                    }
+                }
+            }
         }
 
         for index in 0..count {
@@ -3008,5 +3021,66 @@ mod tests {
             _ => panic!("expected scene layout"),
         }
         let _ = source;
+    }
+
+    #[test]
+    fn drifter_init_refunds_budget_when_spawn_position_fails() {
+        let archive = archive();
+        let mut ambient = ambient_with_archive(&archive, false);
+        let assets = ambient.assets().unwrap().clone();
+
+        let mut oversized = assets.clone();
+        for id in [0x0F_usize, 0x10, 0x11] {
+            let frame = &mut oversized.shared.frames[id];
+            frame.width = 700;
+            frame.height = 200;
+        }
+        let mut rng = Rng::new();
+        ambient.init_drifter_table(&oversized, &mut rng);
+        assert_eq!(ambient.drifter_budgets, DRIFTER_BUDGETS);
+        assert!(ambient
+            .drifters
+            .iter()
+            .all(|slot| *slot == DrifterSlot::default()));
+
+        let mut rng = Rng::new();
+        ambient.init_drifter_table(&assets, &mut rng);
+        assert!(ambient.drifters.iter().any(|slot| slot.active));
+        assert_ne!(ambient.drifter_budgets, DRIFTER_BUDGETS);
+    }
+
+    #[test]
+    fn drifter_pass_refunds_budget_when_spawn_position_fails() {
+        let archive = archive();
+        let mut ambient = ambient_with_archive(&archive, false);
+        let assets = ambient.assets().unwrap().clone();
+
+        let mut oversized = assets.clone();
+        for id in [0x0F_usize, 0x10, 0x11] {
+            let frame = &mut oversized.shared.frames[id];
+            frame.width = 700;
+            frame.height = 200;
+        }
+        ambient.set_assets(oversized);
+        ambient.drifter_count = DRIFTER_SLOTS as u8;
+        ambient.drifter_budgets = DRIFTER_BUDGETS;
+        ambient.wind = -1;
+        let mut rng = Rng::new();
+        let mut render = Render::new(640, 480);
+        ambient.drifter_pass(&mut render, &mut rng).unwrap();
+        assert_eq!(ambient.drifter_budgets, DRIFTER_BUDGETS);
+        assert!(ambient
+            .drifters
+            .iter()
+            .all(|slot| *slot == DrifterSlot::default()));
+        assert_eq!(render.queue.pending(), 0);
+
+        ambient.set_assets(assets);
+        ambient.drifter_budgets = DRIFTER_BUDGETS;
+        let mut rng = Rng::new();
+        let mut render = Render::new(640, 480);
+        ambient.drifter_pass(&mut render, &mut rng).unwrap();
+        assert!(ambient.drifters.iter().any(|slot| slot.active));
+        assert_ne!(ambient.drifter_budgets, DRIFTER_BUDGETS);
     }
 }
