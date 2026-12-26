@@ -19,6 +19,7 @@ pub mod ne;
 pub mod pal;
 pub mod scr;
 pub mod store;
+pub mod stream;
 pub mod ttm;
 pub mod vin;
 pub mod wave;
@@ -534,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn ttm_corpus_recovers_embedded_pace_bytes() {
+    fn ttm_corpus_decodes_packed_sprite_operands() {
         let (archive, _, _) = corpus_archive();
         let coco = Ttm::parse(&archive.get("MJCOCO.TTM").unwrap().payload).unwrap();
         for index in [16usize, 20] {
@@ -568,7 +569,7 @@ mod tests {
             TtmRecord::Words { payload, .. } => {
                 assert_eq!(
                     payload.as_slice(),
-                    &[0x8f, 0x01, 0xdb, 0x00, 0x07, 0x83, 0x00, 0x11]
+                    &[0x8f, 0x01, 0xdb, 0x00, 0x07, 0x00, 0x00, 0x00]
                 );
             }
             _ => unreachable!(),
@@ -591,7 +592,7 @@ mod tests {
                 crate::ttm::TtmRecord::String { opcode, .. } => *opcode,
             })
             .collect();
-        assert_eq!(opcodes, vec![0xC801, 0x4E00, 0x1061, 0xF05F, 0xF01F]);
+        assert_eq!(opcodes, vec![0x1061, 0xF05F, 0xF01F]);
         let strings: Vec<Vec<u8>> = page
             .records
             .iter()
@@ -608,7 +609,7 @@ mod tests {
             ]
         );
         let second = &ttm.pages[1];
-        assert!(page.records.len() == 5);
+        assert!(page.records.len() == 3);
         assert!(second.records.len() >= 10);
     }
 

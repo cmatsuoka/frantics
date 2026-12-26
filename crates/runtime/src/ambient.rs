@@ -2088,6 +2088,36 @@ mod tests {
         Settings::default()
     }
 
+    #[test]
+    fn transition_detail_compares_sprite_and_trunk_in_scene_coordinates() {
+        let archive = archive();
+        let mut ambient = ambient_with_archive(&archive, false);
+        let mut render = Render::new(640, 480);
+        for origin in [(0, 0), (12, 20)] {
+            ambient.scene_origin = origin;
+            for (height, behind) in [(0x90, true), (0x91, false), (0x92, false)] {
+                let rect = Rect::new(origin.0 + 0x1bb, origin.1 + 0x94, 0x16, height);
+                render.buffers.get_mut(BufferId::Shown).fill(15);
+                ambient.detail_at(&mut render, BufferId::Shown, rect, false);
+                let frame = &ambient.assets().unwrap().shared.frames[0x0d];
+                let shown = render.buffers.get(BufferId::Shown);
+                let mut covered = 0;
+                for y in 0..usize::from(frame.height).min(rect.h as usize) {
+                    for x in 0..usize::from(frame.width).min(rect.w as usize) {
+                        let pixel = frame.pixels[y * usize::from(frame.width) + x];
+                        if pixel != 0 && pixel != 15 {
+                            let actual = shown[(rect.y as usize + y) * 640 + rect.x as usize + x];
+                            assert_eq!(actual, if behind { pixel } else { 15 });
+                            covered += 1;
+                        }
+                    }
+                }
+                assert!(covered > 0);
+                assert_eq!(shown[(rect.y as usize - 1) * 640 + rect.x as usize], 15);
+            }
+        }
+    }
+
     fn build_from_preloaded(
         ambient: &mut Ambient,
         archive: &Archive,

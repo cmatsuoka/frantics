@@ -152,17 +152,6 @@ impl TtmObject {
                         }
                     }
                 }
-                // The legacy page-leading bind form packs the sprite id in
-                // the opcode's high byte.
-                if let Some(TtmRecord::Words { opcode, .. }) = entry.records.first() {
-                    if *opcode == 0x1183 {
-                        spawns.push(SpriteRegistration {
-                            key,
-                            id: *opcode >> 8,
-                            page: index as u16,
-                        });
-                    }
-                }
                 entry
             });
             table.push(entry);
@@ -1985,7 +1974,7 @@ mod tests {
     }
 
     #[test]
-    fn shipped_writer_bind_quirks_still_register_sprites() {
+    fn shipped_ttm_records_register_spawns() {
         let archive = archive();
         for (name, key, expected) in [
             ("MJJOG.TTM", 3, &[17u16][..]),
@@ -2276,18 +2265,6 @@ mod tests {
         let before = host.frames.len();
         tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 2);
         assert_eq!(host.frames[before..], [(50, 60, false, false)]);
-    }
-
-    #[test]
-    fn legacy_page_leading_bind_registers_a_spawn_but_not_a_lookup() {
-        let pages = vec![
-            Some(page(vec![record_words(0x1183, &[0x000c, 0x0000, 0x0000])])),
-            Some(page(vec![record_words(0x1201, &[0x0011])])),
-        ];
-        let object = TtmObject::from_pages(1, b"LEGACY.TTM", 2, pages);
-        assert_eq!(object.spawns().len(), 1);
-        assert_eq!(object.spawns()[0].id, 0x11);
-        assert_eq!(object.lookup(0x11), -1);
     }
 
     #[test]

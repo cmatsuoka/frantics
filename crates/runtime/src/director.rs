@@ -1322,7 +1322,7 @@ mod tests {
     }
 
     #[test]
-    fn transition_sprite_vanishes_when_a_gag_body_takes_over() {
+    fn gag_body_stops_refreshing_the_transition_sprite() {
         let (archive, mut wall, mut runtime) = boot();
         let source = TestSource(&archive);
 
@@ -1348,9 +1348,7 @@ mod tests {
 
         // Once a gag body (which the original's animator call skips)
         // owns the record, the draw path stops refreshing the frozen
-        // pose: the delayed restore publishes the underlay one step
-        // later and the sprite disappears instead of standing on until
-        // the next transition jumps it elsewhere.
+        // pose.
         let mut gag_ticks = 0;
         let mut draws_at_gag_start = None;
         loop {
@@ -1375,11 +1373,53 @@ mod tests {
             draws_at_gag_start.unwrap(),
             "gag body steps never redraw the wipe sprite"
         );
-        let visible = wipe_sprite_on_screen(&runtime).expect("selected entry has a frame");
-        assert!(
-            !visible,
-            "the delayed restore publishes the underlay so the sprite vanishes"
+    }
+
+    #[test]
+    fn transition_sprite_delayed_restore_publishes_underlay() {
+        let (archive, mut wall, mut runtime) = boot();
+        let source = TestSource(&archive);
+        advance(&mut runtime, &source, &mut wall, 50);
+        let entry = WipeEntry {
+            obj_index: 0,
+            mirror: true,
+            dx: 465,
+            dy: 217,
+        };
+        let background = runtime.render.buffers.get(BufferId::Background).to_vec();
+        let shown_before = runtime.render.buffers.get(BufferId::Shown).to_vec();
+        runtime.draw_wipe(entry).unwrap();
+        assert_ne!(
+            runtime.render.buffers.get(BufferId::Shown),
+            shown_before.as_slice(),
+            "the wipe sprite is blitted before the restore"
         );
+        runtime
+            .render
+            .flush(&render::DEFAULT_FLUSH_ORDER, &mut runtime.framebuffer);
+        assert_eq!(
+            runtime.render.buffers.get(BufferId::Shown),
+            background.as_slice(),
+            "the delayed copy restores the underlay one flush later"
+        );
+        runtime
+            .render
+            .flush(&render::DEFAULT_FLUSH_ORDER, &mut runtime.framebuffer);
+        let frame = runtime.wipe_objects.as_ref().unwrap().frames[0].clone();
+        let (origin_x, origin_y) = runtime.ambient.scene_origin;
+        let x = (origin_x + i32::from(entry.dx)).max(0) as usize;
+        let y = (origin_y + i32::from(entry.dy)).max(0) as usize;
+        let width = usize::from(frame.width);
+        let height = usize::from(frame.height);
+        for row in y..(y + height).min(480) {
+            for col in x..(x + width).min(640) {
+                assert_eq!(
+                    runtime.framebuffer.pixels[row * 640 + col],
+                    background[row * 640 + col],
+                    "the second present publishes the restored underlay at ({col},{row})"
+                );
+            }
+        }
     }
 
     #[test]
