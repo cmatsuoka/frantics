@@ -59,9 +59,6 @@ impl GagSprite {
         node.pen_bg = 0;
         node.motion_word = 0;
         node.clip = Default::default();
-        node.held_draws.clear();
-        node.seed_draws.clear();
-        node.seed_versions = Default::default();
         self.loop_counter = 0;
     }
 }
@@ -833,27 +830,6 @@ impl AdsEngine {
             .unwrap_or(&[])
     }
 
-    #[cfg(test)]
-    pub fn held_snapshot(&self) -> Vec<(u16, Vec<crate::ttm::SpriteDraw>)> {
-        let mut out: Vec<(u16, Vec<crate::ttm::SpriteDraw>)> = Vec::new();
-        if let Some(slot) = self.active_slot_ref() {
-            for sprite in &slot.sprites {
-                if sprite.node.held_draws.is_empty() {
-                    continue;
-                }
-                if let Some(entry) = out
-                    .iter_mut()
-                    .find(|(key, _)| *key == sprite.node.object_key)
-                {
-                    entry.1.extend(sprite.node.held_draws.iter().copied());
-                } else {
-                    out.push((sprite.node.object_key, sprite.node.held_draws.clone()));
-                }
-            }
-        }
-        out
-    }
-
     pub fn tick(
         &mut self,
         host: &mut dyn TtmHost,
@@ -1446,30 +1422,6 @@ mod tests {
         assert_eq!(slot.order, vec![1, 0]);
         run_items(&mut slot, vec![item(0x4010, &[1, 1])], 10);
         assert_eq!(slot.order, vec![0, 1]);
-    }
-
-    #[test]
-    fn reset_clears_remembered_and_inherited_poses() {
-        let mut sprite = GagSprite::new(1, 2, 0);
-        let draw = crate::ttm::SpriteDraw {
-            slot: 3,
-            frame: 0,
-            x: 1,
-            y: 2,
-            scaled: false,
-            w: 0,
-            h: 0,
-            flags: BlitFlags::default(),
-        };
-        sprite.node.held_draws.push(draw);
-        sprite.node.seed_draws.push(draw);
-        sprite.node.seed_versions[3] = 7;
-        sprite.node.play_state = 1;
-        sprite.reset();
-        assert!(sprite.node.held_draws.is_empty());
-        assert!(sprite.node.seed_draws.is_empty());
-        assert_eq!(sprite.node.seed_versions, [0; crate::ttm::FRAME_SLOTS]);
-        assert_eq!(sprite.node.play_state, 0);
     }
 
     #[test]

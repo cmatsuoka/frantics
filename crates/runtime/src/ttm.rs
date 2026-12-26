@@ -119,8 +119,6 @@ pub struct TtmObject {
     pub palette_slots: [Option<Palette>; PALETTE_SLOTS],
     pub captures: [CaptureSlot; CAPTURE_SLOTS],
     pub resource_cells: [bool; RESOURCE_SLOTS],
-    pub held_draws: Vec<SpriteDraw>,
-    pub slot_versions: [u32; FRAME_SLOTS],
 }
 
 impl TtmObject {
@@ -166,8 +164,6 @@ impl TtmObject {
             palette_slots: core::array::from_fn(|_| None),
             captures: core::array::from_fn(|_| CaptureSlot::default()),
             resource_cells: [false; RESOURCE_SLOTS],
-            held_draws: Vec::new(),
-            slot_versions: [0; FRAME_SLOTS],
         }
     }
 
@@ -218,19 +214,11 @@ impl TtmObject {
         })
     }
 
-    fn invalidate_slot_slot(&mut self, slot: u16) {
-        if let Some(version) = self.slot_versions.get_mut(slot as usize) {
-            *version = version.wrapping_add(1);
-        }
-        self.held_draws.retain(|draw| draw.slot != slot);
-    }
-
     pub fn load_bitmap_slot(&mut self, slot: u16, name: Vec<u8>, bitmap: BitmapSet) -> bool {
         let Some(cell) = self.frame_slots.get_mut(slot as usize) else {
             return false;
         };
         *cell = Some(FrameSlot { name, bitmap });
-        self.invalidate_slot_slot(slot);
         true
     }
 
@@ -240,9 +228,6 @@ impl TtmObject {
         };
         let had = cell.is_some();
         *cell = None;
-        if had {
-            self.invalidate_slot_slot(slot);
-        }
         had
     }
 
@@ -531,18 +516,6 @@ pub struct StoredClip {
     pub enabled: bool,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct SpriteDraw {
-    pub slot: u16,
-    pub frame: u16,
-    pub x: i32,
-    pub y: i32,
-    pub scaled: bool,
-    pub w: i32,
-    pub h: i32,
-    pub flags: BlitFlags,
-}
-
 #[derive(Clone, Debug)]
 pub struct TtmNode {
     pub object_key: u16,
@@ -569,9 +542,6 @@ pub struct TtmNode {
     pub pen_fg: u8,
     pub pen_bg: u8,
     pub clip: StoredClip,
-    pub held_draws: Vec<SpriteDraw>,
-    pub seed_draws: Vec<SpriteDraw>,
-    pub seed_versions: [u32; FRAME_SLOTS],
 }
 
 impl TtmNode {
@@ -611,9 +581,6 @@ impl TtmNode {
             pen_fg: 0,
             pen_bg: 0,
             clip: StoredClip::default(),
-            held_draws: Vec::new(),
-            seed_draws: Vec::new(),
-            seed_versions: [0; FRAME_SLOTS],
         }
     }
 }
@@ -672,7 +639,6 @@ pub struct TtmState {
     pub deferred_load: bool,
     pub scroll_offset: u32,
     pub row_cull_bound: i32,
-    pub drawn_draws: Vec<SpriteDraw>,
 }
 
 impl Default for TtmState {
@@ -702,7 +668,6 @@ impl Default for TtmState {
             deferred_load: false,
             scroll_offset: 0,
             row_cull_bound: 0,
-            drawn_draws: Vec::new(),
         }
     }
 }
@@ -744,42 +709,6 @@ fn default_blit(host: &mut dyn TtmHost, state: &TtmState, x: i32, y: i32, w: i32
         return;
     }
     host.default_blit(Rect::new(x, y, w, h), state.display_mode > 2);
-}
-
-fn seed_current(object: &TtmObject, versions: &[u32; FRAME_SLOTS], draw: &SpriteDraw) -> bool {
-    match (
-        object.slot_versions.get(draw.slot as usize),
-        versions.get(draw.slot as usize),
-    ) {
-        (Some(current), Some(recorded)) => current == recorded,
-        _ => false,
-    }
-}
-
-fn replay_draws(
-    host: &mut dyn TtmHost,
-    state: &TtmState,
-    object: &TtmObject,
-    draws: &[SpriteDraw],
-) {
-    for draw in draws {
-        if let Some(entry) = object.frame_entry(draw.slot, draw.frame) {
-            if draw.scaled {
-                host.blit_frame_scaled(entry.frame, draw.x, draw.y, draw.w, draw.h, draw.flags);
-                default_blit(host, state, draw.x, draw.y, draw.w, draw.h);
-            } else {
-                host.blit_frame(entry.frame, draw.x, draw.y, draw.flags);
-                default_blit(
-                    host,
-                    state,
-                    draw.x,
-                    draw.y,
-                    entry.frame.width as i32,
-                    entry.frame.height as i32 + 2,
-                );
-            }
-        }
-    }
 }
 
 fn present_fill_rect(host: &mut dyn TtmHost, rect: Rect) {
@@ -1349,32 +1278,6 @@ fn a_class_effect(
                     } else {
                         host.blit_frame(entry.frame, sx, sy, flags);
                     }
-                    let dw = if scaled {
-                        sw
-                    } else {
-                        i32::from(entry.frame.width)
-                    };
-                    let dh = if scaled {
-                        sh
-                    } else {
-                        i32::from(entry.frame.height) + 2
-                    };
-                    if sx < state.canvas_width
-                        && sy < state.canvas_height
-                        && sx.wrapping_add(dw) > 0
-                        && sy.wrapping_add(dh) > 0
-                    {
-                        state.drawn_draws.push(SpriteDraw {
-                            slot: p3,
-                            frame: p2,
-                            x: sx,
-                            y: sy,
-                            scaled,
-                            w: sw,
-                            h: sh,
-                            flags,
-                        });
-                    }
                 }
             }
         }
@@ -1665,22 +1568,8 @@ pub fn tick_node(
             current_page: node.current_page,
         };
     }
-    if node.held_draws.is_empty() && node.seed_draws.is_empty() && !object.held_draws.is_empty() {
-        node.seed_draws = object.held_draws.clone();
-        node.seed_versions = [0; FRAME_SLOTS];
-        for draw in &node.seed_draws {
-            if let Some(slot) = node.seed_versions.get_mut(draw.slot as usize) {
-                *slot = object
-                    .slot_versions
-                    .get(draw.slot as usize)
-                    .copied()
-                    .unwrap_or(0);
-            }
-        }
-    }
     state.reposition = false;
     state.interval = -1;
-    state.drawn_draws.clear();
     state.pen_fg = node.pen_fg;
     state.pen_bg = node.pen_bg;
     if node.clip.enabled {
@@ -1701,7 +1590,6 @@ pub fn tick_node(
     let page_before = node.current_page;
     let finished = run_page_stream(object, node, state, host, rng, page_before);
     if !finished || node.node_type == 5 {
-        state.drawn_draws.clear();
         if node.node_type != 5 {
             node.pending_page = node.base_page;
             node.play_state = 4;
@@ -1719,43 +1607,6 @@ pub fn tick_node(
             advanced: false,
             current_page: node.current_page,
         };
-    }
-    let replay_held = state.display_mode > 2 && !state.default_blit_suppressed;
-    if !state.drawn_draws.is_empty() {
-        let drawn = core::mem::take(&mut state.drawn_draws);
-        let mut touched: Vec<u16> = Vec::new();
-        for pose in &drawn {
-            if !touched.contains(&pose.slot) {
-                touched.push(pose.slot);
-            }
-        }
-        object.held_draws.clear();
-        for &slot in &touched {
-            if let Some(version) = object.slot_versions.get_mut(slot as usize) {
-                *version = version.wrapping_add(1);
-            }
-            for pose in &drawn {
-                if pose.slot == slot && !object.held_draws.contains(pose) {
-                    object.held_draws.push(*pose);
-                }
-            }
-        }
-        node.seed_draws.clear();
-        let mut merged: Vec<SpriteDraw> = Vec::new();
-        for pose in drawn {
-            if !merged.contains(&pose) {
-                merged.push(pose);
-            }
-        }
-        node.held_draws = merged;
-    } else {
-        let seed_versions = node.seed_versions;
-        node.seed_draws
-            .retain(|old| seed_current(object, &seed_versions, old));
-        if replay_held {
-            replay_draws(host, state, object, &node.held_draws);
-            replay_draws(host, state, object, &node.seed_draws);
-        }
     }
     node.idle_latch = true;
     node.last_armed = node.current_page;
@@ -2160,243 +2011,6 @@ mod tests {
         assert_eq!(node.current_page, 0);
         assert_eq!(node.play_state, 4);
         assert_eq!(node.interval, 0);
-    }
-
-    #[test]
-    fn wait_page_replays_the_last_drawn_sprite_pose() {
-        let pages = vec![
-            Some(page(vec![
-                record_words(0xA504, &[10, 20, 0, 3]),
-                record_words(0x1021, &[0]),
-            ])),
-            Some(page(vec![
-                record_words(0xA601, &[0]),
-                record_words(0x1021, &[0]),
-            ])),
-            Some(page(vec![record_words(0x1021, &[0])])),
-        ];
-        let mut object = TtmObject::from_pages(1, b"HOLD.TTM", 3, pages);
-        assert!(object.load_bitmap_slot(
-            3,
-            b"HOLD.BMP".to_vec(),
-            BitmapSet {
-                frames: vec![Frame {
-                    width: 4,
-                    height: 2,
-                    pixels: vec![0; 8],
-                }],
-                overlay: None,
-            }
-        ));
-        let mut node = TtmNode::new(1, 0, 0);
-        let mut state = TtmState::new();
-        let mut host = TraceHost::default();
-        let mut rng = Rng::new();
-
-        let first = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 0);
-        assert!(first.finished);
-        assert_eq!(host.frames.len(), 1);
-        assert_eq!(host.presents, vec![Rect::new(10, 20, 4, 4)]);
-        assert_eq!(object.held_draws.len(), 1);
-        assert_eq!(node.current_page, 1);
-
-        let wait = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 1);
-        assert!(wait.finished);
-        assert_eq!(host.frames.len(), 2);
-        assert_eq!(host.frames[1], (10, 20, false, false));
-        assert_eq!(host.presents.len(), 2);
-        assert_eq!(host.presents[1], Rect::new(10, 20, 4, 4));
-        assert_eq!(node.current_page, 2);
-
-        let bare = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 2);
-        assert!(bare.finished);
-        assert_eq!(host.frames.len(), 3);
-        assert_eq!(node.current_page, 3);
-
-        let done = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 3);
-        assert!(!done.finished);
-        assert_eq!(node.play_state, 4);
-        assert_eq!(host.frames.len(), 3);
-
-        let idle = tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 4);
-        assert!(!idle.ran);
-        assert_eq!(host.frames.len(), 3);
-        assert_eq!(object.held_draws.len(), 1);
-    }
-
-    #[test]
-    fn new_page_drops_poses_from_slots_it_no_longer_draws() {
-        let pages = vec![
-            Some(page(vec![
-                record_words(0xA504, &[10, 20, 0, 1]),
-                record_words(0xA504, &[30, 40, 0, 3]),
-                record_words(0x1021, &[0]),
-            ])),
-            Some(page(vec![
-                record_words(0xA504, &[50, 60, 0, 3]),
-                record_words(0x1021, &[0]),
-            ])),
-            Some(page(vec![record_words(0x1021, &[0])])),
-        ];
-        let mut object = TtmObject::from_pages(1, b"POSE.TTM", 3, pages);
-        for slot in [1, 3] {
-            assert!(object.load_bitmap_slot(
-                slot,
-                Vec::new(),
-                BitmapSet {
-                    frames: vec![Frame {
-                        width: 4,
-                        height: 2,
-                        pixels: vec![0; 8]
-                    }],
-                    overlay: None,
-                }
-            ));
-        }
-        let mut node = TtmNode::new(1, 0, 0);
-        let mut state = TtmState::new();
-        let mut host = TraceHost::default();
-        let mut rng = Rng::new();
-        tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 0);
-        assert_eq!(node.held_draws.len(), 2);
-        tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 1);
-        assert_eq!(node.held_draws.len(), 1);
-        assert_eq!(node.held_draws[0].slot, 3);
-        let before = host.frames.len();
-        tick_node(&mut object, &mut node, &mut state, &mut host, &mut rng, 2);
-        assert_eq!(host.frames[before..], [(50, 60, false, false)]);
-    }
-
-    #[test]
-    fn concurrent_nodes_keep_their_own_held_pose() {
-        let pages = vec![
-            Some(page(vec![
-                record_words(0xA504, &[10, 20, 0, 3]),
-                record_words(0x1021, &[0]),
-            ])),
-            Some(page(vec![
-                record_words(0xA504, &[30, 40, 0, 3]),
-                record_words(0x1021, &[0]),
-            ])),
-            Some(page(vec![
-                record_words(0xA601, &[0]),
-                record_words(0x1021, &[0]),
-            ])),
-        ];
-        let mut object = TtmObject::from_pages(1, b"HOLD.TTM", 3, pages);
-        assert!(object.load_bitmap_slot(
-            3,
-            b"HOLD.BMP".to_vec(),
-            BitmapSet {
-                frames: vec![Frame {
-                    width: 4,
-                    height: 2,
-                    pixels: vec![0; 8],
-                }],
-                overlay: None,
-            }
-        ));
-        let mut state = TtmState::new();
-        let mut host = TraceHost::default();
-        let mut rng = Rng::new();
-
-        let mut node_a = TtmNode::new(1, 0, 0);
-        let mut node_b = TtmNode::new(1, 1, 1);
-        tick_node(&mut object, &mut node_a, &mut state, &mut host, &mut rng, 0);
-        tick_node(&mut object, &mut node_b, &mut state, &mut host, &mut rng, 1);
-        assert_eq!(node_a.held_draws[0].x, 10);
-        assert_eq!(node_b.held_draws[0].x, 30);
-
-        node_a.current_page = 2;
-        node_b.current_page = 2;
-        tick_node(&mut object, &mut node_a, &mut state, &mut host, &mut rng, 2);
-        assert_eq!(host.frames.last(), Some(&(10, 20, false, false)));
-        tick_node(&mut object, &mut node_b, &mut state, &mut host, &mut rng, 3);
-        assert_eq!(host.frames.last(), Some(&(30, 40, false, false)));
-
-        let mut node_c = TtmNode::new(1, 2, 2);
-        tick_node(&mut object, &mut node_c, &mut state, &mut host, &mut rng, 4);
-        assert_eq!(host.frames.last(), Some(&(30, 40, false, false)));
-    }
-
-    #[test]
-    fn new_frame_replaces_inherited_pose_even_across_slots() {
-        let pages = vec![
-            Some(page(vec![
-                record_words(0xA504, &[10, 20, 0, 3]),
-                record_words(0x1021, &[5]),
-            ])),
-            Some(page(vec![
-                record_words(0xA504, &[30, 40, 1, 3]),
-                record_words(0x1021, &[5]),
-            ])),
-            Some(page(vec![
-                record_words(0xA504, &[50, 60, 0, 2]),
-                record_words(0x1021, &[5]),
-            ])),
-            Some(page(vec![
-                record_words(0xA601, &[0]),
-                record_words(0x1021, &[5]),
-            ])),
-        ];
-        let mut object = TtmObject::from_pages(1, b"SEED.TTM", 4, pages);
-        assert!(object.load_bitmap_slot(
-            3,
-            b"SLOT3.BMP".to_vec(),
-            BitmapSet {
-                frames: vec![
-                    Frame {
-                        width: 4,
-                        height: 2,
-                        pixels: vec![0; 8],
-                    };
-                    2
-                ],
-                overlay: None,
-            }
-        ));
-        assert!(object.load_bitmap_slot(
-            2,
-            b"SLOT2.BMP".to_vec(),
-            BitmapSet {
-                frames: vec![Frame {
-                    width: 4,
-                    height: 2,
-                    pixels: vec![0; 8],
-                }],
-                overlay: None,
-            }
-        ));
-        let mut state = TtmState::new();
-        let mut host = TraceHost::default();
-        let mut rng = Rng::new();
-
-        let mut node_a = TtmNode::with_state(1, 1, 0, 1, 0);
-        let mut node_b = TtmNode::with_state(1, 2, 2, 1, 0);
-        tick_node(&mut object, &mut node_a, &mut state, &mut host, &mut rng, 0);
-        assert_eq!(node_a.held_draws.len(), 1);
-
-        tick_node(&mut object, &mut node_b, &mut state, &mut host, &mut rng, 0);
-        assert_eq!(node_b.held_draws.len(), 1);
-        assert_eq!(node_b.held_draws[0].slot, 2);
-        assert!(node_b.seed_draws.is_empty());
-
-        node_a.current_page = 1;
-        tick_node(&mut object, &mut node_a, &mut state, &mut host, &mut rng, 0);
-        assert_eq!(node_a.held_draws.len(), 1);
-        assert_eq!(node_a.held_draws[0].x, 30);
-
-        let before = host.frames.len();
-        tick_node(&mut object, &mut node_b, &mut state, &mut host, &mut rng, 0);
-        assert!(node_b.seed_draws.is_empty());
-        assert_eq!(host.frames[before..], [(50, 60, false, false)]);
-
-        let held_slots: Vec<u16> = object.held_draws.iter().map(|draw| draw.slot).collect();
-        assert_eq!(held_slots, [2]);
-        assert!(object
-            .held_draws
-            .iter()
-            .any(|draw| draw.slot == 2 && draw.x == 50));
     }
 
     #[test]
