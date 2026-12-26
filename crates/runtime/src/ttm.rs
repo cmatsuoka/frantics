@@ -1050,15 +1050,14 @@ fn main_dispatch(
         }
         0x4204 => {
             if !idle && state.display_mode > 2 {
-                present_fill_rect(
-                    host,
-                    Rect::new(
-                        sign_extend(x),
-                        sign_extend(y),
-                        sign_extend(p2),
-                        sign_extend(p3),
-                    ),
+                let rect = Rect::new(
+                    sign_extend(x),
+                    sign_extend(y),
+                    sign_extend(p2),
+                    sign_extend(p3),
                 );
+                host.copy_layers(rect, Layer::Shown, Layer::Background);
+                present_fill_rect(host, rect);
             }
         }
         0x4214 => {}
@@ -1842,6 +1841,108 @@ mod tests {
     }
 
     #[test]
+    fn mjsand_spawn_table_matches_the_shipped_pack() {
+        let archive = archive();
+        let record = archive.get("MJSAND.TTM").unwrap();
+        let object = TtmObject::parse(1, b"MJSAND.TTM", &record.payload).unwrap();
+        assert_eq!(object.page_count, 298);
+        let leading: [(u16, u16); 44] = [
+            (1, 1),
+            (2, 16),
+            (10, 2),
+            (12, 3),
+            (15, 5),
+            (24, 14),
+            (25, 15),
+            (29, 10),
+            (32, 7),
+            (35, 8),
+            (49, 40),
+            (58, 41),
+            (59, 48),
+            (81, 49),
+            (83, 55),
+            (84, 70),
+            (89, 74),
+            (94, 72),
+            (99, 73),
+            (104, 56),
+            (110, 50),
+            (118, 51),
+            (119, 52),
+            (128, 35),
+            (169, 37),
+            (186, 36),
+            (199, 42),
+            (209, 53),
+            (210, 83),
+            (211, 57),
+            (224, 58),
+            (237, 59),
+            (250, 60),
+            (263, 79),
+            (264, 80),
+            (265, 77),
+            (271, 78),
+            (277, 81),
+            (278, 82),
+            (279, 75),
+            (285, 76),
+            (291, 84),
+            (294, 46),
+            (297, 85),
+        ];
+        for &(index, id) in &leading {
+            let entry = object.page_entry(index as i32).expect("page exists");
+            let spawn = entry
+                .spawn
+                .as_ref()
+                .unwrap_or_else(|| panic!("page {index} must lead with a spawn record"));
+            assert_eq!(spawn.class, 0x1111, "page {index} spawn class");
+            assert_eq!(spawn.id, id, "page {index} spawn id");
+            assert_eq!(object.lookup(id), index as i32, "lookup({id})");
+        }
+        for &(index, id) in &[(23u16, 13u16), (37, 17)] {
+            let entry = object.page_entry(index as i32).expect("page exists");
+            assert_eq!(
+                entry.spawn.map(|spawn| (spawn.class, spawn.id)),
+                Some((0x1111, id)),
+                "page {index} leading spawn"
+            );
+        }
+        let spawns: Vec<u16> = object.spawns().iter().map(|s| s.id).collect();
+        for &(_, id) in &leading {
+            assert!(spawns.contains(&id), "registered spawn {id}");
+        }
+        let mut extras: Vec<u16> = spawns.clone();
+        for &(_, id) in &leading {
+            if let Some(pos) = extras.iter().position(|&x| x == id) {
+                extras.remove(pos);
+            }
+        }
+        extras.sort_unstable();
+        assert_eq!(
+            extras,
+            [13u16, 17],
+            "only mid-page spawns besides the 44 binds"
+        );
+        let flag = object.page_records(83).unwrap();
+        assert_eq!(
+            flag.first(),
+            Some(&record_words(0x1111, &[55])),
+            "RAISE FLAG page must lead with spawn id 55"
+        );
+        assert!(
+            flag.iter()
+                .any(|r| matches!(r, TtmRecord::Words { opcode: 0x1201, .. })),
+            "RAISE FLAG page must contain lookup 55"
+        );
+        for &index in &[12u16, 13, 14] {
+            assert!(object.page_records(index as i32).is_some());
+        }
+    }
+
+    #[test]
     fn fishwalk_pages_advance_after_the_wait_deadline() {
         let object = fishwalk();
         let mut registry = ObjectRegistry::new();
@@ -2156,6 +2257,22 @@ mod tests {
             vec![(Rect::new(5, 6, 20, 10), Layer::Compose, Layer::Shown)]
         );
         assert_eq!(host.presents, vec![Rect::new(5, 6, 20, 10)]);
+    }
+
+    #[test]
+    fn op_4204_freezes_the_region_into_the_background_before_presenting() {
+        let pages = vec![Some(page(vec![record_words(0x4204, &[10, 20, 30, 40])]))];
+        let mut object = TtmObject::from_pages(1, b"F.TTM", 1, pages);
+        let mut node = TtmNode::new(1, 1, 0);
+        let mut state = TtmState::new();
+        let mut host = TraceHost::default();
+        let mut rng = Rng::new();
+        run_page_stream(&mut object, &mut node, &mut state, &mut host, &mut rng, 0);
+        assert_eq!(
+            host.copies,
+            vec![(Rect::new(10, 20, 30, 40), Layer::Shown, Layer::Background)]
+        );
+        assert_eq!(host.presents, vec![Rect::new(10, 20, 30, 40)]);
     }
 
     #[test]
