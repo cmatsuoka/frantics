@@ -717,6 +717,13 @@ fn present_fill_rect(host: &mut dyn TtmHost, rect: Rect) {
     }
 }
 
+// The original skips fill steps whose rectangle is thinner than 3 pixels.
+fn present_guarded_fill_rect(host: &mut dyn TtmHost, rect: Rect) {
+    if rect.w >= 3 && rect.h >= 3 {
+        present_fill_rect(host, rect);
+    }
+}
+
 fn is_a_window(opcode: u16) -> bool {
     opcode & 0xF000 == 0xA000
 }
@@ -1327,11 +1334,7 @@ fn a_range_family1(
     let rect = Rect::new(x, y, w, h);
     match opcode {
         0xA014 => {}
-        0xA024 => {
-            if w >= 3 && h >= 3 {
-                present_fill_rect(host, rect);
-            }
-        }
+        0xA024 => present_guarded_fill_rect(host, rect),
         0xA034 => {
             let r = (w / 2).max(h / 2);
             if r > 0 {
@@ -1348,10 +1351,10 @@ fn a_range_family1(
                     let bottom = Rect::new(x, inner.bottom(), w, y + h - inner.bottom());
                     let left = Rect::new(x, inner.y, inner.x - x, inner.h);
                     let right = Rect::new(inner.right(), inner.y, x + w - inner.right(), inner.h);
-                    present_fill_rect(host, top);
-                    present_fill_rect(host, bottom);
-                    present_fill_rect(host, left);
-                    present_fill_rect(host, right);
+                    present_guarded_fill_rect(host, top);
+                    present_guarded_fill_rect(host, bottom);
+                    present_guarded_fill_rect(host, left);
+                    present_guarded_fill_rect(host, right);
                 }
             }
         }
@@ -1384,14 +1387,14 @@ fn a_range_family1(
         0xA074 => {
             let mut band = 0;
             while band <= h - 6 {
-                present_fill_rect(host, Rect::new(x, band, w, 3));
+                present_guarded_fill_rect(host, Rect::new(x, band, w, 3));
                 band += 1;
             }
         }
         0xA084 => {
             let mut start = y + h - 3;
             while start >= y + 3 {
-                present_fill_rect(host, Rect::new(x, start, w, 3));
+                present_guarded_fill_rect(host, Rect::new(x, start, w, 3));
                 start -= 1;
             }
         }
@@ -1404,7 +1407,7 @@ fn a_range_family1(
                 let p_h = 1000 * half_h / r;
                 let off_w = p_w * di / 1000;
                 let off_h = p_h * di / 1000;
-                present_fill_rect(
+                present_guarded_fill_rect(
                     host,
                     Rect::new(x + half_w - off_w, y + half_h - off_h, off_w * 2, off_h * 2),
                 );
@@ -1414,7 +1417,7 @@ fn a_range_family1(
         _ => {
             let repeats = h - 5;
             for _ in 0..repeats.max(0) {
-                present_fill_rect(host, Rect::new(x, y, w, 3));
+                present_guarded_fill_rect(host, Rect::new(x, y, w, 3));
             }
         }
     }
@@ -2307,6 +2310,64 @@ mod tests {
             host.presents,
             vec![Rect::new(-10, 10, 100, 50), Rect::new(-10, 10, 108, 52)]
         );
+    }
+
+    #[test]
+    fn family1_fill_steps_thinner_than_three_pixels_present_nothing() {
+        let pages = vec![Some(page(vec![
+            record_words(0xA024, &[10, 10, 2, 40]),
+            record_words(0xA034, &[40, 100, 4, 4]),
+            record_words(0xA074, &[40, 200, 2, 10]),
+        ]))];
+        let mut object = TtmObject::from_pages(1, b"G.TTM", 1, pages);
+        let mut node = TtmNode::new(1, 1, 0);
+        let mut state = TtmState::new();
+        state.default_blit_suppressed = true;
+        let mut host = TraceHost::default();
+        let mut rng = Rng::new();
+        run_page_stream(&mut object, &mut node, &mut state, &mut host, &mut rng, 0);
+        assert!(host.presents.is_empty());
+    }
+
+    #[test]
+    fn family1_fill_guard_passes_three_pixel_and_larger_steps() {
+        let pages = vec![Some(page(vec![record_words(0xA074, &[40, 50, 60, 10])]))];
+        let mut object = TtmObject::from_pages(1, b"G.TTM", 1, pages);
+        let mut node = TtmNode::new(1, 1, 0);
+        let mut state = TtmState::new();
+        state.default_blit_suppressed = true;
+        let mut host = TraceHost::default();
+        let mut rng = Rng::new();
+        run_page_stream(&mut object, &mut node, &mut state, &mut host, &mut rng, 0);
+        let bands: Vec<Rect> = (0..5).map(|band| Rect::new(40, band, 60, 3)).collect();
+        assert_eq!(host.presents, bands);
+    }
+
+    #[test]
+    fn a044_row_strips_bypass_the_three_pixel_fill_guard() {
+        let pages = vec![Some(page(vec![record_words(0xA044, &[40, 50, 60, 10])]))];
+        let mut object = TtmObject::from_pages(1, b"G.TTM", 1, pages);
+        let mut node = TtmNode::new(1, 1, 0);
+        let mut state = TtmState::new();
+        state.default_blit_suppressed = true;
+        let mut host = TraceHost::default();
+        let mut rng = Rng::new();
+        run_page_stream(&mut object, &mut node, &mut state, &mut host, &mut rng, 0);
+        let rows: Vec<Rect> = (1..=10).map(|pass| Rect::new(40, 50 + pass, 60, 1)).collect();
+        assert_eq!(host.presents, rows);
+    }
+
+    #[test]
+    fn a0b5_fill_bypasses_the_three_pixel_guard() {
+        let pages = vec![Some(page(vec![record_words(0xA0B5, &[40, 50, 2, 40])]))];
+        let mut object = TtmObject::from_pages(1, b"G.TTM", 1, pages);
+        let mut node = TtmNode::new(1, 1, 0);
+        let mut state = TtmState::new();
+        state.default_blit_suppressed = true;
+        let mut host = TraceHost::default();
+        let mut rng = Rng::new();
+        run_page_stream(&mut object, &mut node, &mut state, &mut host, &mut rng, 0);
+        assert_eq!(host.presents, vec![Rect::new(40, 50, 2, 40)]);
     }
 
     #[test]
