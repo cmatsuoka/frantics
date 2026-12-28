@@ -1,3 +1,7 @@
+//! Incremental DEFLATE (RFC 1951) decompressor: consumes compressed bytes
+//! from a [`Reader`] and produces output plus a running CRC-32, resumable at
+//! any byte boundary so the ZIP layer can feed arbitrary chunks.
+
 use alloc_lib::vec::Vec;
 
 use crate::crc32;
@@ -9,6 +13,8 @@ const MAX_DIST_CODES: usize = 32;
 const MAX_CODES: usize = 320;
 const MAX_BITS: usize = 15;
 
+/// Canonical Huffman decoding table in the classic count/symbol form:
+/// `count[len]` codes per length, symbols packed by length.
 pub struct Huffman {
     count: [u16; MAX_BITS + 1],
     symbol: [u16; MAX_CODES],
@@ -22,6 +28,9 @@ impl Huffman {
         }
     }
 
+    /// Builds the table from code lengths, rejecting over-subscribed sets
+    /// (checked via the Kraft inequality). Incomplete sets are allowed here
+    /// and surface as a format error while decoding.
     fn build(lengths: &[u8]) -> Result<Self, Error> {
         if lengths.len() > MAX_CODES {
             return Err(Error::Format);
@@ -59,8 +68,10 @@ impl Huffman {
     }
 }
 
+/// LSB-first bit cursor over a [`Reader`]; holds at most 64 buffered bits.
 pub struct BitReader {
     bits: u64,
+    /// Buffered bit count.
     len: u8,
 }
 
@@ -79,6 +90,7 @@ impl BitReader {
         }
     }
 
+    /// Reads `n` low-order bits, or `None` if fewer remain buffered.
     pub fn read(&mut self, reader: &mut Reader, n: u8) -> Option<u32> {
         if n == 0 {
             return Some(0);
@@ -98,6 +110,8 @@ impl BitReader {
         Some(value)
     }
 
+    /// Walks the canonical code one bit at a time; `Ok(None)` means the
+    /// symbol straddles the buffered input.
     fn decode(&mut self, reader: &mut Reader, huffman: &Huffman) -> Result<Option<u16>, Error> {
         self.fill_to(reader, MAX_BITS as u8);
         let available = self.len as usize;
@@ -131,16 +145,20 @@ impl BitReader {
         Err(Error::Format)
     }
 
+    /// Discards bits up to the next byte boundary (end of a DEFLATE block).
     pub fn align(&mut self) {
         let drop = self.len % 8;
         self.bits >>= drop;
         self.len -= drop;
     }
 
+    /// Whole bytes still buffered after alignment.
     pub fn aligned_len_bytes(&self) -> usize {
         self.len as usize / 8
     }
 
+    /// Hands whole buffered bytes back to the reader after alignment, so the
+    /// ZIP layer can keep parsing the next entry from the same stream.
     pub fn unread_aligned(&mut self, reader: &mut Reader) {
         if self.len == 0 {
             return;
@@ -157,11 +175,17 @@ impl BitReader {
     }
 }
 
+/// Result of one [`Inflater::step`] call.
 pub enum Step {
+    /// Progressed as far as buffered input allows; feed more bytes.
     NeedInput,
+    /// Final block consumed; no further input will be read.
     Finished,
 }
 
+/// Resumable sub-state of the DEFLATE state machine. Each phase returns to
+/// its start (with saved indices) when input runs short, so the whole parse
+/// survives arbitrary chunk boundaries.
 enum Phase {
     BlockHeader,
     StoredLen,
@@ -177,21 +201,29 @@ enum Phase {
     Finished,
 }
 
+/// One DEFLATE stream: output bytes, running CRC-32, and decoded size, with
+/// a hard cap (`max_size`) that fails the stream as `TooLarge` when exceeded.
 pub struct Inflater {
     bits: BitReader,
     phase: Phase,
+    /// Final-block flag of the block currently being parsed.
     bfinal: bool,
     lencode: Huffman,
     distcode: Huffman,
     clcode: Huffman,
     cl_lens: [u8; 19],
     clen_count: usize,
+    /// Combined literal/distance code lengths while decoding the dynamic header.
     lens: [u8; MAX_CODES],
     hlit: usize,
     hdist: usize,
+    /// Write cursor into `lens` while decoding the dynamic header.
     lens_index: usize,
+    /// Most recent code length written to `lens` (what repeat symbol 16 repeats).
     prev_len: u8,
+    /// Length-symbol payload awaiting its distance symbol.
     pending_len: u32,
+    /// Distance symbol awaiting its extra bits.
     pending_dist_sym: u16,
     pub out: Vec<u8>,
     pub crc: u32,
@@ -262,6 +294,7 @@ impl Inflater {
         }
     }
 
+    /// Parses until input is exhausted or the final block ends.
     pub fn step(&mut self, reader: &mut Reader) -> Result<Step, Error> {
         loop {
             match self.phase {
@@ -454,6 +487,7 @@ impl Inflater {
     }
 }
 
+/// `(base, extra_bits)` for length symbols 257..=285.
 fn length_table(symbol: u16) -> Result<(u32, u8), Error> {
     let value = match symbol {
         257 => (3, 0),
@@ -490,6 +524,7 @@ fn length_table(symbol: u16) -> Result<(u32, u8), Error> {
     Ok(value)
 }
 
+/// `(base, extra_bits)` for distance symbols 0..=29.
 fn distance_table(symbol: u16) -> Result<(u32, u8), Error> {
     let value = match symbol {
         0 => (1, 0),

@@ -14,6 +14,8 @@ const fn align_up(value: usize, align: usize) -> usize {
     (value + align - 1) & !(align - 1)
 }
 
+/// Free-list block header stored in place; `size` covers header + payload +
+/// the pointer-to-block word kept just below the returned address.
 #[repr(C)]
 struct Header {
     size: usize,
@@ -22,9 +24,12 @@ struct Header {
 
 const HEADER_SIZE: usize = size_of::<Header>();
 
+/// Sorted-by-address free list plus the high-water mark of allocated memory.
 struct HeapState {
     free: *mut Header,
+    /// End of memory claimed by the heap (grows with `memory.grow`).
     end: usize,
+    /// False until the first allocation seeds the list from `__heap_base`.
     started: bool,
 }
 
@@ -70,6 +75,8 @@ impl HeapState {
         }
     }
 
+    /// Inserts a free block, coalescing with adjacent neighbours in both
+    /// directions to keep the list merge-sorted and fragmentation-free.
     unsafe fn insert_free(&mut self, address: usize, size: usize) {
         let size = size & !(MIN_ALIGN - 1);
         if size < HEADER_SIZE {
@@ -126,6 +133,8 @@ impl HeapState {
         true
     }
 
+    /// First-fit search over the free list; extends linear memory (and
+    /// retries) when no block is large enough.
     unsafe fn allocate(&mut self, layout: Layout) -> *mut u8 {
         self.ensure_started();
         let align = if layout.align() > MIN_ALIGN {
@@ -180,6 +189,8 @@ impl HeapState {
         }
     }
 
+    /// Recovers the block address from the pointer-to-block word below the
+    /// returned address and returns the whole block to the free list.
     unsafe fn deallocate(&mut self, pointer: *mut u8) {
         if pointer.is_null() {
             return;

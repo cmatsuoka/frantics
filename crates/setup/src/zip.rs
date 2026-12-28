@@ -1,3 +1,9 @@
+//! Streaming reader for the ZIP subset used by the resource packs: stored
+//! and deflated local entries only (no encryption, no ZIP64), parsed forward
+//! from the first local header without seeking to the central directory.
+//! Bytes arrive through [`ZipStream::feed`], so a download can be extracted
+//! as it streams in, and parsing stops as soon as every wanted entry is found.
+
 use alloc_lib::vec::Vec;
 
 use crate::crc32;
@@ -5,37 +11,52 @@ use crate::error::Error;
 use crate::inflate::{Inflater, Step};
 use crate::reader::Reader;
 
+/// Cap on a single decompressed entry; guards against decompression bombs.
 const MAX_ENTRY_SIZE: u64 = 64 * 1024 * 1024;
 const LOCAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+/// Signatures that mark "end of local entries": reaching any of them ends
+/// the scan successfully.
 const CENTRAL_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
 const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
 const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
 const ZIP64_LOCATOR_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
 const DATA_DESCRIPTOR_SIG: u32 = 0x0807_4b50;
 const DESC_SIG_BYTES: [u8; 4] = [0x50, 0x4b, 0x07, 0x08];
+/// crc + compressed size + uncompressed size.
 const DESC_BODY_LEN: usize = 12;
 
+/// One extracted archive member: raw name bytes and full payload.
 pub struct Entry {
     pub name: Vec<u8>,
     pub data: Vec<u8>,
 }
 
+/// How a stored (method 0) entry's end is located. Without the data
+/// descriptor flag the sizes are known up front; with it, the payload is
+/// scanned byte-by-byte for the descriptor signature.
 enum StoredScan {
     Known {
         remaining: u64,
     },
     Descriptor {
+        /// Bytes that looked like the start of the signature but did not
+        /// complete it; they belong to the payload.
         carry: Vec<u8>,
+        /// Bytes collected after a full signature match, pending verification.
         desc: Vec<u8>,
+        /// CRC and size at the moment the signature matched; the descriptor
+        /// must agree with both, else the "signature" was payload data.
         sig_crc: u32,
         sig_size: u64,
     },
 }
 
+/// Forward-only parse position across local entries.
 enum State {
     LocalHeader {
         buf: Vec<u8>,
     },
+    /// Unwanted entry whose compressed size is known: skip without copying.
     Skip {
         remaining: u64,
     },
@@ -53,8 +74,12 @@ enum State {
     Done,
 }
 
+/// Sub-state of a deflated entry after the deflate stream ends: with the
+/// descriptor flag set, three trailing words must be read and checked before
+/// the entry is complete.
 enum InflateStage {
     Deflate,
+    /// First descriptor word, which may be the optional descriptor signature.
     DescFirst,
     DescCrc,
     DescCsize,
@@ -65,10 +90,14 @@ struct InflateEntry {
     inflater: Inflater,
     name: Vec<u8>,
     wanted: bool,
+    /// Data-descriptor flag (general purpose bit 3): sizes live in the
+    /// trailing descriptor, not the local header.
     bit3: bool,
     expected_crc: u32,
     expected_size: u64,
     compressed_size: u32,
+    /// Stream position when this entry's data began; lets the parser derive
+    /// the compressed size from consumption once the block ends.
     entry_read_start: u64,
     compressed_bytes: u64,
     stage: InflateStage,
@@ -76,12 +105,18 @@ struct InflateEntry {
     desc_csize: u32,
 }
 
+/// Outcome of one state-machine step.
 enum Progress {
+    /// Consumed a whole entry (or part of a header); keep parsing.
     Progress,
     NeedInput,
     Done,
 }
 
+/// Incremental ZIP extractor. Register wanted names with [`ZipStream::want`]
+/// before feeding; matching is on lowercased basenames, so directory prefixes
+/// and case differences are ignored. With no wants registered, every entry is
+/// extracted and the scan runs to the end of the local-entry region.
 pub struct ZipStream {
     reader: Reader,
     state: State,
@@ -101,15 +136,20 @@ impl ZipStream {
         }
     }
 
+    /// Registers a wanted entry name (lowercased basename); must be called
+    /// before the entry appears in the fed stream.
     pub fn want(&mut self, name: &[u8]) {
         self.wanted.push(basename_lower(name));
         self.found.push(false);
     }
 
+    /// Entries extracted so far, in archive order.
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
 
+    /// True when every wanted entry has been found (or, with no wants, when
+    /// the local-entry region has been scanned to its end).
     pub fn complete(&self) -> bool {
         if self.wanted.is_empty() {
             matches!(self.state, State::Done)
@@ -118,6 +158,8 @@ impl ZipStream {
         }
     }
 
+    /// Parses buffered input as far as it allows; stops early once every
+    /// wanted entry has been found. No-op after completion.
     pub fn feed(&mut self, chunk: &[u8]) -> Result<(), Error> {
         if matches!(self.state, State::Done) {
             return Ok(());
@@ -148,6 +190,9 @@ impl ZipStream {
         }
     }
 
+    /// Validates the outcome after feeding stops: `Format` if the stream ran
+    /// to its end without all wants being met, `Truncated` if input simply
+    /// stopped mid-entry.
     pub fn finish(&self) -> Result<(), Error> {
         if self.complete() {
             return Ok(());
@@ -377,6 +422,9 @@ impl ZipStream {
                         let desc_crc = le32(desc, 0);
                         let desc_csize = le32(desc, 4);
                         let desc_usize = le32(desc, 8);
+                        // A signature found inside stored payload data must
+                        // agree with the CRC and size recorded when it matched;
+                        // otherwise the bytes were ordinary content.
                         if desc_crc == crc32::finish(*sig_crc)
                             && desc_csize == desc_usize
                             && desc_csize as u64 == *sig_size
@@ -503,6 +551,8 @@ impl ZipStream {
     }
 }
 
+/// Folds one payload byte into CRC/size tracking and, for wanted entries,
+/// the collected data (enforcing the size cap).
 fn commit_byte(
     crc: &mut u32,
     size: &mut u64,
@@ -534,6 +584,7 @@ fn fill_to(buf: &mut Vec<u8>, reader: &mut Reader, need: usize) {
     }
 }
 
+/// True if the extra-fields chain contains a ZIP64 header (id 0x0001).
 fn extra_has_zip64(extra: &[u8]) -> bool {
     let mut offset = 0usize;
     while offset + 4 <= extra.len() {
@@ -547,6 +598,8 @@ fn extra_has_zip64(extra: &[u8]) -> bool {
     false
 }
 
+/// Basename with directories stripped (both separators) and ASCII-lowercased,
+/// so wants match regardless of how the archive spells paths.
 fn basename_lower(name: &[u8]) -> Vec<u8> {
     let base = match name.iter().rposition(|&byte| byte == b'/' || byte == b'\\') {
         Some(index) => &name[index + 1..],

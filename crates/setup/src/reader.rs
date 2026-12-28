@@ -1,8 +1,16 @@
+//! Growable read buffer for feeding byte streams in arbitrary chunks.
+
 use alloc_lib::vec::Vec;
 
+/// Read cursor over an owned buffer. Bytes already consumed stay in `buf`
+/// until [`Reader::compact`] reclaims them, so peeked-ahead data survives
+/// compaction boundaries.
 pub struct Reader {
     pub buf: Vec<u8>,
+    /// First unconsumed byte.
     pub pos: usize,
+    /// Total bytes ever consumed; lets callers measure stream progress
+    /// across entry boundaries.
     pub consumed: u64,
 }
 
@@ -19,6 +27,7 @@ impl Reader {
         self.buf.len() - self.pos
     }
 
+    /// Next unconsumed byte, or `None` at end of buffered input.
     pub fn pull_byte(&mut self) -> Option<u8> {
         if self.pos < self.buf.len() {
             let byte = self.buf[self.pos];
@@ -30,6 +39,7 @@ impl Reader {
         }
     }
 
+    /// Borrows the next `n` bytes without copying; `None` if short.
     pub fn take(&mut self, n: usize) -> Option<&[u8]> {
         if self.available() < n {
             return None;
@@ -40,6 +50,7 @@ impl Reader {
         Some(&self.buf[start..self.pos])
     }
 
+    /// Skips up to `n` bytes, returning how many were skipped.
     pub fn skip_up_to(&mut self, n: u64) -> u64 {
         let take = core::cmp::min(self.available() as u64, n) as usize;
         self.pos += take;
@@ -47,6 +58,8 @@ impl Reader {
         take as u64
     }
 
+    /// Re-inserts already-consumed bytes ahead of the cursor (used to hand
+    /// leftover bits back to the stream after a Huffman read overshoot).
     pub fn push_front(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -59,6 +72,7 @@ impl Reader {
         self.pos = 0;
     }
 
+    /// Drops fully-consumed prefix bytes once the backlog grows large.
     pub fn compact(&mut self) {
         if self.pos == self.buf.len() {
             self.buf.clear();
