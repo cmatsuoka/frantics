@@ -1,3 +1,8 @@
+//! Show director: glues the scheduler, ambient scene engine, gag engine,
+//! and render pipeline into one `Runtime` that advances on host time. A
+//! host calls `init` once, then `tick` per frame; each due timer tick runs
+//! one director step.
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -23,14 +28,22 @@ use crate::tables::Tables;
 use crate::time::{self, ActorSink, Master, MASTER_PERIOD_MS, TIMER_PERIOD_MS};
 use crate::ttm::{Layer, TtmHost};
 
+/// Actor slot driven by the 16 ms master clock.
 const MASTER_SLOT: usize = 0;
+/// Actor slot driven by the 50 ms director timer; each fire is one show step.
 const DIRECTOR_SLOT: usize = 1;
+/// Record type id that changes scene and band only, with no gag.
 const BARE_SCENE_CHANGE: u8 = 0xFF;
+/// Sound played when a special record starts.
 const STING_SOUND_ID: u8 = 25;
+/// Cooldown floor and random range applied after a bare scene change.
 const COOLDOWN_MIN: u16 = 180;
 const COOLDOWN_RANGE: u16 = 240;
+/// Startup image hold before the first show rebuild (see `tick`).
 const INTRO_HOLD_MS: u32 = 3_000;
 
+/// Top-level runtime: owns every subsystem and advances the show on host
+/// time. Build with `new`, load assets with `init`, then drive with `tick`.
 pub struct Runtime {
     settings: Settings,
     scheduler: Scheduler,
@@ -52,6 +65,8 @@ pub struct Runtime {
     wipe_draws: u32,
 }
 
+/// Bridges gag-script draw requests to the render pipeline, framebuffer,
+/// asset cache, and sound queue; implements the TTM engine's host hooks.
 struct DirectorHost<'a> {
     source: &'a dyn AssetSource,
     render: &'a mut Render,
@@ -137,6 +152,8 @@ impl TtmHost for DirectorHost<'_> {
         h: i32,
         flags: BlitFlags,
     ) -> Option<Rect> {
+        // Nearest-neighbor sampling with optional mirroring; transparent
+        // source pixels leave the destination untouched.
         let fw = i32::from(frame.width);
         let fh = i32::from(frame.height);
         if fw <= 0 || fh <= 0 || w <= 0 || h <= 0 {
@@ -370,6 +387,8 @@ impl<'a> DirectorHost<'a> {
     }
 }
 
+/// Rasterizes a circle as a point list: filled disks fill every row;
+/// outlines add a transposed pass so the top and bottom stay closed.
 fn ellipse_points(cx: i32, cy: i32, radius: i32, filled: bool) -> Vec<(i32, i32)> {
     let mut points = Vec::new();
     if radius < 0 {
@@ -399,6 +418,7 @@ fn ellipse_points(cx: i32, cy: i32, radius: i32, filled: bool) -> Vec<(i32, i32)
     points
 }
 
+/// Maps actor-clock slots to master ticks and director steps.
 struct Driver<'a> {
     master: &'a mut Master,
     steps: u32,
@@ -415,6 +435,8 @@ impl ActorSink for Driver<'_> {
 }
 
 impl Runtime {
+    /// Builds an idle runtime from settings, using the shipped default
+    /// content tables. No assets are loaded until `init`.
     pub fn new(settings: Settings) -> Result<Self, Error> {
         let tables = Tables::with_blob(None)?;
         let scheduler = Scheduler::new(&tables)?;
@@ -492,10 +514,11 @@ impl Runtime {
             self.clock.advance(wall.now_ms(), &mut driver);
             driver.steps
         };
-        // Intentional deviation: current hosts tick far faster than 1992
-        // machines, so the startup image would be replaced before it could
-        // be read. The show's first rebuild is held back for a few seconds
-        // (the clock still advances, so no catch-up burst follows).
+        // Intentional deviation: current hosts tick far faster than the
+        // show's intended cadence, so the startup image would be replaced
+        // before it could be read. The show's first rebuild is held back
+        // for a few seconds (the clock still advances, so no catch-up
+        // burst follows).
         let held = wall.now_ms().wrapping_sub(self.intro_started) < self.intro_hold_ms;
         if !held {
             for _ in 0..steps {
@@ -526,9 +549,8 @@ impl Runtime {
             self.scheduler.rng_mut(),
             &mut self.master,
         )?;
-        // The original draws the transition sprite inside its animator
-        // call, so only record paths that run the animator refresh it;
-        // a step that ends without one lets the sprite vanish.
+        // Only steps that run the wipe animator draw the transition sprite;
+        // a step that ends without refreshing it lets the sprite vanish.
         let mut animator_sprite = None;
         loop {
             let Some(index) = self.scheduler.current_record() else {
@@ -603,14 +625,16 @@ impl Runtime {
         if let Some(entry) = animator_sprite {
             self.draw_wipe(entry)?;
         }
-        // The holiday overlay paints over the transition sprite in the
-        // original frame order, so it must be drawn after the wipe draw.
+        // The holiday overlay paints over the transition sprite, so it
+        // must be drawn after the wipe draw.
         self.ambient.holiday_pass(&mut self.render, false)?;
         self.render
             .flush(&render::DEFAULT_FLUSH_ORDER, &mut self.framebuffer);
         Ok(())
     }
 
+    /// Resolves the record's gag type, selects and arms its sequence, and
+    /// sets the panorama origin.
     fn gag_activate(&mut self, source: &dyn AssetSource, record: Recipe) -> bool {
         // Every arm recomputes the origin from the scene origin; adjusting
         // the current value would carry a scroll shift into later gags.
@@ -640,6 +664,8 @@ impl Runtime {
         true
     }
 
+    /// Runs one frame of the active gag script against the shared TTM
+    /// state; returns whether anything drew.
     fn gag_tick(&mut self, source: &dyn AssetSource) -> bool {
         let Runtime {
             scheduler,
@@ -665,6 +691,7 @@ impl Runtime {
             .tick(&mut host, rng, frame_counter)
     }
 
+    /// True when a gag is active and its record's sequence has finished.
     fn gag_done(&self, record: Recipe) -> bool {
         if self.gag_registry.active_handle().is_none() {
             return false;
@@ -674,6 +701,10 @@ impl Runtime {
             .done(u16::from(record.sub_id))
     }
 
+    /// Drops cached gag packs for the new playlist, rebuilds the schedule
+    /// from the current date and time, folds each accepted record's flags
+    /// into the scene modes, and rebuilds the ambient scene until it
+    /// succeeds.
     fn rebuild_show(
         &mut self,
         source: &dyn AssetSource,
@@ -728,8 +759,8 @@ impl Runtime {
     /// scene origin plus the entry offset. The sprite composites over the
     /// object layer with the detail pass run over the full frame rect.
     /// While the entry stays selected it is redrawn on every step that
-    /// runs the transition animator (the paths where the original calls
-    /// it): each draw publishes the freshly blitted region immediately
+    /// runs the transition animator: each draw publishes the freshly
+    /// blitted region immediately
     /// and schedules a second publish one flush later, then restores the
     /// object layer from the background underlay — so the sprite stays
     /// continuously on screen while the animator runs and the restored
@@ -744,8 +775,8 @@ impl Runtime {
         let Some(objects) = self.wipe_objects.as_ref() else {
             return Ok(());
         };
-        // The original only NULL-tests the entry; out-of-range indices
-        // usually read zero and draw nothing, so a bounds skip matches.
+        // Out-of-range indices draw nothing, so skipping on a bounds miss
+        // matches the expected result.
         let Some(frame) = objects.frames.get(entry.obj_index as usize) else {
             return Ok(());
         };
@@ -874,6 +905,8 @@ impl Runtime {
         self.ambient.last_layout()
     }
 
+    /// Names of the assets currently in use — the running gag's pack,
+    /// sequences, objects, and the movie backdrop — for host display.
     pub fn resource_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         let gag_running = self
@@ -903,6 +936,7 @@ impl Runtime {
     }
 }
 
+/// Appends a name unless it is empty or already present.
 fn push_unique_name(names: &mut Vec<String>, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
@@ -1469,9 +1503,8 @@ mod tests {
             }
         }
 
-        // Once a gag body (which the original's animator call skips)
-        // owns the record, the draw path stops refreshing the frozen
-        // pose.
+        // Once a gag body (whose steps skip the animator call) owns the
+        // record, the draw path stops refreshing the frozen pose.
         let mut gag_ticks = 0;
         let mut draws_at_gag_start = None;
         loop {

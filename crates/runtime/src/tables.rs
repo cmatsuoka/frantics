@@ -1,3 +1,8 @@
+//! Content tables: a compact tagged-section container holding the data-driven
+//! content (transition matrices, wipe parameters, recipe pools, etc.). A
+//! default blob ships in the binary and any injected blob is merged over it,
+//! so edited packs run without engine changes.
+
 use alloc::vec::Vec;
 
 use crate::error::Error;
@@ -7,6 +12,7 @@ pub const VERSION: u16 = 1;
 pub const HEADER_LEN: usize = 8;
 pub const SECTION_HEADER_LEN: usize = 8;
 
+// Section tags known to the runtime; unknown tags are preserved verbatim.
 pub const TAG_TRANSITION_MATRIX: [u8; 4] = *b"TRAN";
 pub const TAG_OPTION_LISTS: [u8; 4] = *b"OPTL";
 pub const TAG_WIPE_PARAMS: [u8; 4] = *b"WPAR";
@@ -20,12 +26,15 @@ pub const TAG_WAVE_FRAME_TRACKS: [u8; 4] = *b"WFRM";
 pub const TAG_DEFAULT_PALETTE: [u8; 4] = *b"DPAL";
 pub const TAG_GRAY_RAMP: [u8; 4] = *b"GRAM";
 
+/// One tagged payload inside a table container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Section {
     pub tag: [u8; 4],
     pub data: Vec<u8>,
 }
 
+/// Ordered collection of sections; lookup is by tag, iteration order is the
+/// insertion order (encoding sorts by tag for canonical output).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tables {
     sections: Vec<Section>,
@@ -462,10 +471,13 @@ const DEFAULT_TABLE_BLOB: &[u8] = &[
 // END GENERATED TABLES
 
 impl Tables {
+    /// Parses the built-in default blob; falls back to empty on corruption
+    /// so a damaged build still runs with defaults.
     pub fn shipped_default() -> Self {
         Self::parse(DEFAULT_TABLE_BLOB).unwrap_or_default()
     }
 
+    /// Default tables with an optional injected blob merged on top.
     pub fn with_blob(blob: Option<&[u8]>) -> Result<Self, Error> {
         let mut tables = Self::shipped_default();
         if let Some(blob) = blob {
@@ -551,6 +563,7 @@ impl Tables {
         out
     }
 
+    /// Replaces sections present in `other`; keeps everything else.
     pub fn merge(&mut self, other: &Tables) {
         for section in &other.sections {
             match self

@@ -1,11 +1,17 @@
+//! Palette handling: the 16-entry session palette, its default colors, and a
+//! small cache of animated palettes addressed by handle. Scripts load and
+//! activate cached palettes; the framebuffer always reads the working copy.
+
 pub type Rgb = [u8; 3];
 pub type Palette = [Rgb; PALETTE_ENTRIES];
 
 pub const PALETTE_ENTRIES: usize = 16;
 pub const ZERO: Palette = [[0, 0, 0]; PALETTE_ENTRIES];
-// The spec's palette table has 10 slots: slot 0 is the working copy, these 9 are the handle cache.
+/// The spec's palette table has 10 slots: slot 0 is the working copy, these
+/// 9 are the handle cache.
 pub const CACHE_SLOTS: usize = 9;
 
+/// Shipped default colors, matching the default palette table.
 pub const DEFAULT_PALETTE: Palette = [
     [0, 0, 0],
     [0, 0, 128],
@@ -25,6 +31,9 @@ pub const DEFAULT_PALETTE: Palette = [
     [255, 255, 255],
 ];
 
+/// Handle-addressed palette cache plus the working copy renderers read from.
+/// Activating a handle copies its colors into `working`; releasing a handle
+/// frees its slot but leaves the working copy (and rendering) untouched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaletteCache {
     working: Palette,

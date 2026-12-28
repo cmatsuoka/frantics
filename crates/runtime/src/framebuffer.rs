@@ -1,3 +1,6 @@
+//! The indexed canvas the runtime draws into and presents to the host.
+//! Pixels hold palette indices; presenters expand dirty rectangles to RGBA.
+
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -7,13 +10,17 @@ use crate::palette::Palette;
 pub const CANVAS_WIDTH: u16 = 640;
 pub const CANVAS_HEIGHT: u16 = 480;
 
+/// Indexed framebuffer plus the set of dirty rectangles since the last clear.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Framebuffer {
     pub width: u16,
     pub height: u16,
     pub pixels: Vec<u8>,
     pub palette: Palette,
+    /// Dirty regions accumulated by [`Framebuffer::mark_dirty`]; overlapping
+    /// and adjacent rects are merged so the list stays small.
     pub dirty: Vec<Rect>,
+    /// Incremented on every dirty mark; lets hosts skip redraws cheaply.
     pub generation: u32,
 }
 

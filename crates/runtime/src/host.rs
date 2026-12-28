@@ -1,3 +1,7 @@
+//! The host-facing boundary: clocks, assets, and input events the engine
+//! consumes. Implementations are provided by each presenter (WASM, native).
+
+/// Calendar date supplied by the host clock.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Date {
     pub year: u16,
@@ -11,6 +15,7 @@ impl Date {
     }
 }
 
+/// Wall-clock hour and minute.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Hm {
     pub hour: u8,
@@ -23,26 +28,34 @@ impl Hm {
     }
 }
 
+/// Time provider for scheduling and time-of-day scene selection.
 pub trait Clock {
+    /// Monotonic milliseconds since an arbitrary host-defined epoch.
     fn now_ms(&self) -> u32;
     fn date(&self) -> Date;
     fn time(&self) -> Hm;
 }
 
+/// Named access to the resource pack. The runtime never touches the
+/// filesystem itself; everything arrives as bytes keyed by record name.
 pub trait AssetSource {
     fn load(&self, name: &str) -> Option<&[u8]>;
 
+    /// Sound data by wave id; defaults to unavailable so hosts without audio
+    /// still run the full engine.
     fn wave(&self, id: u8) -> Option<&[u8]> {
         let _ = id;
         None
     }
 }
 
+/// User input delivered to the engine each frame.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum InputEvent {
     KeyDown(u32),
     Char(u32),
     ButtonDown { x: i32, y: i32, button: u8 },
     MouseMove { x: i32, y: i32, mask: u8 },
+    /// The host window lost focus or was deactivated.
     ActivationLost,
 }

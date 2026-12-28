@@ -1,3 +1,6 @@
+//! High-level scene composition: blitting a backdrop scene and sprite frames
+//! into the render buffers, with dirty tracking for presentation.
+
 use antics_assets::bmp::Frame;
 use antics_assets::scr::Scr;
 
@@ -8,6 +11,9 @@ use crate::render::{
     blit_sprite, BlitFlags, BufferId, Clip, DrawOp, Render, SourceImage, MODE_PRESENT,
 };
 
+/// Copies a backdrop scene into the background buffer and presents it.
+/// Backdrops are top-anchored: any rows below the scene height are cleared
+/// to palette index 0. Returns the full dirty rectangle.
 pub fn compose_backdrop(
     render: &mut Render,
     _framebuffer: &mut Framebuffer,
@@ -58,6 +64,9 @@ pub fn compose_backdrop(
     Ok(full)
 }
 
+/// Blits one animation frame at (x, y) onto the shown buffer, honoring the
+/// current clip window. Returns `Ok(None)` when the sprite falls entirely
+/// outside the clip; otherwise the opaque bounding box that was drawn.
 pub fn compose_sprite(
     render: &mut Render,
     _framebuffer: &mut Framebuffer,

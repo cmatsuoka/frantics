@@ -1,9 +1,14 @@
+//! Runtime settings decoded from the resource pack's INI section, with
+//! defaults for any missing key.
+
 use alloc::vec::Vec;
 
 use antics_assets::ini::{self, Ini};
 
 use crate::error::Error;
 
+/// User-facing configuration: content toggles, playback clock seed, and the
+/// asset directory hint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub source_dir: Vec<u8>,
@@ -23,17 +28,16 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            // The original seeds this with an absolute drive/cwd; an empty
-            // path leaves relative lookups to the host.
+            // Empty leaves relative lookups to the host; the shipped INI
+            // supplies an absolute path.
             source_dir: Vec::new(),
             background: true,
             clouds: true,
             waves: true,
             sounds: true,
             password: Vec::new(),
-            // The reconciliation floor and season-marker start are 1; the
-            // original zero-initialized counters are reset to 1 on the first
-            // playlist rebuild.
+            // Playlist day counter and introduction step both start at 1;
+            // a zero from a malformed INI is treated as "not yet started".
             num_days: 1,
             introduction: 1,
             current_year: 0,
@@ -70,8 +74,7 @@ impl Settings {
         if let Some(value) = &ini.password {
             settings.password = value.clone();
         }
-        // The original reader stores these into byte and word globals, so
-        // out-of-range integers narrow by truncation.
+        // Out-of-range integers narrow by truncation to fit their fields.
         if let Some(value) = ini.num_days {
             settings.num_days = value as u8;
         }
@@ -200,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn integer_values_narrow_like_the_original_globals() {
+    fn integer_values_narrow_by_truncation() {
         let settings = Settings::parse(
             b"[ScreenSaver.ScreenAntics]\r\nNumDays=300\r\nIntroduction=257\r\nCurrentYear=65537\r\nCurrentMonth=-1\r\nCurrentDay=-2\r\nStartTime=65537\r\n",
         )

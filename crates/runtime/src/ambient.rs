@@ -1,3 +1,7 @@
+//! Ambient scene engine: composes the backdrop (solid or movie) and
+//! animates the living layers on top of it — waves, drifters, animated
+//! props, foam, and holiday overlays.
+
 use alloc::string::String;
 
 use antics_assets::bmp::{BitmapSet, Frame};
@@ -14,16 +18,20 @@ use crate::settings::Settings;
 use crate::tables::{Tables, TAG_BACKGROUND_MOVIES, TAG_HOLIDAY_RECTS, TAG_WAVE_FRAME_TRACKS};
 use crate::time::Master;
 
+/// Names of the bitmap sets the ambient passes draw from.
 pub const SHARED_BITMAP_NAME: &str = "BACKGRND.BMP";
 pub const FOAM_BITMAP_NAME: &str = "MRAFT.BMP";
 pub const HOLIDAY_BITMAP_NAME: &str = "HOLIDAY.BMP";
 
 pub const WAVE_SLOTS: usize = 30;
 pub const DRIFTER_SLOTS: usize = 15;
+/// Concurrent-spawn budgets per wave/drifter kind.
 pub const WAVE_BUDGETS: [u8; 4] = [30, 4, 2, 1];
 pub const DRIFTER_BUDGETS: [u8; 3] = [8, 4, 2];
+/// Ambient activity required before an empty wave slot may respawn.
 pub const WAVE_ACTIVITY_THRESHOLD: u16 = 100;
 
+/// Backdrop movie names by role: three day variants, night, and intro.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackgroundMovies {
     pub day: [String; 3],
@@ -31,6 +39,8 @@ pub struct BackgroundMovies {
     pub intro: String,
 }
 
+/// Where a holiday overlay attaches: a sprite index plus an anchor rect
+/// relative to the scene origin.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct HolidayAnchor {
     pub sprite: u16,
@@ -40,6 +50,7 @@ pub struct HolidayAnchor {
     pub h: i32,
 }
 
+/// Holiday anchors for ids 1..=4.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HolidayAnchors {
     pub entries: [HolidayAnchor; 4],
@@ -55,12 +66,16 @@ impl HolidayAnchors {
     }
 }
 
+/// Frame tracks per wave kind: each row lists the shared-frame indexes
+/// a wave cycles through; the last entry (-1) ends the track. Rows are
+/// stored in reverse kind order (row 0 is kind 3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaveFrameTracks {
     pub rows: [[i8; 8]; 3],
 }
 
 impl WaveFrameTracks {
+    /// Track for a wave kind (1..=3), if any.
     pub fn for_type(&self, kind: u8) -> Option<&[i8; 8]> {
         let index = match kind {
             1 => 2,
@@ -72,6 +87,7 @@ impl WaveFrameTracks {
     }
 }
 
+/// Ambient content tables decoded from the resource pack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AmbientTables {
     pub background: BackgroundMovies,
@@ -174,6 +190,8 @@ fn parse_wave_tracks(section: &[u8]) -> Result<WaveFrameTracks, Error> {
 }
 
 impl AmbientTables {
+    /// Decodes the background-movie, holiday-anchor, and wave-track
+    /// sections; a missing or malformed section is an error.
     pub fn from_tables(tables: &Tables) -> Result<Self, Error> {
         let background = parse_background_movies(
             tables
@@ -198,6 +216,8 @@ impl AmbientTables {
     }
 }
 
+/// Scene mode picked by gags or the director; `Indoor` skips all ambient
+/// animation and draws a solid backdrop.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum SceneMode {
     #[default]
@@ -206,13 +226,17 @@ pub enum SceneMode {
     Indoor,
 }
 
+/// Scene flags that gags and the director can override; the defaults
+/// keep everything enabled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SceneModes {
     pub scene_mode: SceneMode,
+    /// `None` means the variant is coin-flipped on the next build.
     pub layout_variant: Option<u8>,
     pub gag_fx: bool,
     pub foam_suppressed: bool,
     pub holiday_enabled: bool,
+    /// Bitmask restricting prop placement zones; 0xFFFF means unset.
     pub placement_mask: u16,
 }
 
@@ -229,6 +253,7 @@ impl Default for SceneModes {
     }
 }
 
+/// Bitmap sets used by the ambient passes.
 #[derive(Clone, Debug)]
 pub struct AmbientAssets {
     pub shared: BitmapSet,
@@ -237,6 +262,8 @@ pub struct AmbientAssets {
 }
 
 impl AmbientAssets {
+    /// Loads the shared and foam sets; the holiday set is loaded only
+    /// when a holiday is active, and its absence is tolerated.
     pub fn load(source: &dyn AssetSource, holiday_active: bool) -> Result<Self, Error> {
         let shared = crate::resource::load_bitmap(source, SHARED_BITMAP_NAME)?;
         let foam = crate::resource::load_bitmap(source, FOAM_BITMAP_NAME)?;
@@ -253,6 +280,9 @@ impl AmbientAssets {
     }
 }
 
+/// One wave slot. Kind 0 is a stationary glint that lapses on its
+/// countdown; kinds 1-3 are sprites drifting with the wind, animated
+/// through their frame track. An empty slot is inactive at (0, 0).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct WaveSlot {
     pub active: bool,
@@ -264,6 +294,8 @@ pub struct WaveSlot {
     pub track_index: u8,
 }
 
+/// One drifter slot: a sprite crossing the sky with the wind, stepping
+/// every `period` ticks and retiring once off-screen.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DrifterSlot {
     pub active: bool,
@@ -274,12 +306,14 @@ pub struct DrifterSlot {
     pub countdown: u16,
 }
 
+/// Backdrop source: a cleared solid plane or a movie scene name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Backdrop {
     Solid,
     Movie(String),
 }
 
+/// Snapshot of a built scene, returned to the director.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SceneLayout {
     pub backdrop: Backdrop,
@@ -291,12 +325,17 @@ pub struct SceneLayout {
     pub foam_level: u8,
 }
 
+/// Result of a scene build; the first call only preloads assets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SceneBuildOutcome {
+    /// Assets loaded; the layout is not built yet.
     Preloaded,
+    /// Scene composed; carries the layout snapshot.
     Built(SceneLayout),
 }
 
+/// A static prop: placement relative to the scene origin, the shared
+/// frame base, and which `prop_frames` counter animates it.
 #[derive(Copy, Clone, Debug)]
 struct PropDef {
     id: u8,
@@ -308,6 +347,7 @@ struct PropDef {
     counter: usize,
 }
 
+/// Prop tables per layout variant.
 const PROPS_VARIANT0: [PropDef; 3] = [
     PropDef {
         id: 3,
@@ -377,6 +417,7 @@ const PROPS_VARIANT1: [PropDef; 4] = [
     },
 ];
 
+/// Scenery rect that suppresses wave sprites fully contained in it.
 struct WaveZone {
     dx: i32,
     dy: i32,
@@ -384,6 +425,7 @@ struct WaveZone {
     h: i32,
 }
 
+/// Suppression zones per layout variant.
 const WAVE_ZONES_VARIANT0: [WaveZone; 3] = [
     WaveZone {
         dx: 0x10F,
@@ -426,6 +468,8 @@ const WAVE_ZONES_VARIANT1: [WaveZone; 3] = [
     },
 ];
 
+/// Ambient scene state: scene modes and origins, wave/drifter slots,
+/// per-kind budgets, and prop animation counters.
 #[derive(Clone, Debug)]
 pub struct Ambient {
     tables: AmbientTables,
@@ -447,6 +491,9 @@ pub struct Ambient {
     last_layout: Option<SceneLayout>,
 }
 
+/// Weighted roll: each weight spans 655 units of a 16-bit space (so one
+/// weight unit is roughly one percent); returns the 1-based index of the
+/// winning bucket, or 0 when a weight is zero or all buckets are exhausted.
 fn dice(rng: &mut Rng, weights: &[u16]) -> u8 {
     let mut roll = rng.next_u16() as u32;
     for (index, &weight) in weights.iter().enumerate() {
@@ -462,10 +509,13 @@ fn dice(rng: &mut Rng, weights: &[u16]) -> u8 {
     0
 }
 
+/// Current ambient activity level feeding the wave-spawn gate; fixed at
+/// zero, which keeps empty slots from respawning waves.
 fn wave_activity_counter() -> u16 {
     0
 }
 
+/// Foam level (1..=5) for a story day, clamped.
 fn foam_level_for_day(story_day: u8) -> u8 {
     let raw = story_day.saturating_sub(1);
     if raw < 1 {
@@ -477,6 +527,8 @@ fn foam_level_for_day(story_day: u8) -> u8 {
     }
 }
 
+/// Relation of one rect to another: 2 = fully contained, 1 = overlap,
+/// 0 = disjoint.
 fn rect_relation(x: i32, y: i32, w: i32, h: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> u8 {
     let x = x as i64;
     let y = y as i64;
@@ -499,6 +551,9 @@ fn rect_relation(x: i32, y: i32, w: i32, h: i32, rx: i32, ry: i32, rw: i32, rh: 
     contained + overlap
 }
 
+/// Random point within `[base, base + jitter)`; the frame size shrinks
+/// the range so sprites stay on-screen. `None` when the adjusted range
+/// goes negative.
 fn spawn_position(
     rng: &mut Rng,
     base_x: i32,
@@ -529,6 +584,7 @@ fn spawn_position(
     Some((x, y))
 }
 
+/// True when the frame's declared dimensions match its pixel count.
 fn frame_valid(frame: &Frame) -> bool {
     let Some(len) = (frame.width as usize).checked_mul(frame.height as usize) else {
         return false;
@@ -536,6 +592,8 @@ fn frame_valid(frame: &Frame) -> bool {
     frame.width != 0 && frame.height != 0 && len == frame.pixels.len()
 }
 
+/// Blits a raw frame into a plane through the render clip; `None` when
+/// the frame or destination plane is malformed.
 pub(crate) fn blit_raw(
     render: &mut Render,
     dest: BufferId,
@@ -574,6 +632,7 @@ pub(crate) fn blit_raw(
     )
 }
 
+/// Queues a Shown-to-Compose present of `rect`.
 pub(crate) fn enqueue_present(render: &mut Render, rect: Rect) -> Result<(), Error> {
     render.enqueue(
         DrawOp {
@@ -586,6 +645,7 @@ pub(crate) fn enqueue_present(render: &mut Render, rect: Rect) -> Result<(), Err
     )
 }
 
+/// Queues a plane-to-plane copy of `rect`.
 pub(crate) fn enqueue_copy(
     render: &mut Render,
     rect: Rect,
@@ -603,12 +663,16 @@ pub(crate) fn enqueue_copy(
     )
 }
 
+/// True when a pending present already covers `rect`, so a redraw can
+/// be skipped.
 fn covered(render: &Render, rect: Rect) -> bool {
     render
         .queue
         .overlap(rect, BufferId::Shown, BufferId::Compose)
 }
 
+/// Advances the next prop animation counter in round-robin order,
+/// wrapping each at 3.
 fn rotate_prop_frames(frames: &mut [u8; 3]) {
     if frames[0] == frames[2] {
         frames[0] += 1;
@@ -624,6 +688,8 @@ fn rotate_prop_frames(frames: &mut [u8; 3]) {
     }
 }
 
+/// Picks a drifter kind for the roll, falling back through lower kinds
+/// when a budget is exhausted; `None` when all are.
 fn select_drifter_kind(roll: u8, budgets: &mut [u8; 3]) -> Option<usize> {
     let chain: &[usize] = match roll {
         1 => &[2, 1, 0],
@@ -692,6 +758,8 @@ impl Ambient {
         self.modes = SceneModes::default();
     }
 
+    /// Folds gag flag/state words into the scene modes; the all-ones
+    /// pair resets everything to defaults.
     pub fn apply_gag_flags(&mut self, flags: u16, state: u16) {
         if flags == 0xFFFF && state == 0xFFFF {
             self.reset_modes();
@@ -739,6 +807,8 @@ impl Ambient {
         }
     }
 
+    /// Loads the ambient bitmap sets once. On failure the wave and
+    /// drifter counts are cleared so dependent passes stay quiet.
     pub fn preload(&mut self, source: &dyn AssetSource) -> Result<(), Error> {
         if self.preloaded {
             return Ok(());
@@ -759,6 +829,8 @@ impl Ambient {
         }
     }
 
+    /// Lazily loads the holiday bitmap when a holiday is active but its
+    /// set is missing.
     fn ensure_holiday_asset(&mut self, source: &dyn AssetSource) {
         if self.holiday_id == 0 {
             return;
@@ -778,6 +850,8 @@ impl Ambient {
         }
     }
 
+    /// Origin chosen from the placement mask and layout variant; some
+    /// mask values pin a fixed origin or narrow the jitter ranges.
     fn initial_origin(&self, rng: &mut Rng, variant: u8) -> (i32, i32) {
         let raw_mask = self.modes.placement_mask;
         let mask = if raw_mask == 0xFFFF { 0 } else { raw_mask };
@@ -823,6 +897,7 @@ impl Ambient {
         }
     }
 
+    /// Resets all wave slots and restores the per-kind budgets.
     fn init_wave_table(&mut self) {
         self.wave_budgets = WAVE_BUDGETS;
         for slot in &mut self.waves {
@@ -830,6 +905,8 @@ impl Ambient {
         }
     }
 
+    /// Resets budgets, picks the wind direction, and pre-spawns
+    /// drifters within budget.
     fn init_drifter_table(&mut self, assets: &AmbientAssets, rng: &mut Rng) {
         self.drifter_budgets = DRIFTER_BUDGETS;
         self.wind = if dice(rng, &[0x32]) == 0 { 1 } else { -1 };
@@ -867,6 +944,8 @@ impl Ambient {
         }
     }
 
+    /// Composes the scene into the background plane. The first call
+    /// only preloads assets and reports `Preloaded`.
     pub fn scene_build(
         &mut self,
         source: &dyn AssetSource,
@@ -1097,7 +1176,7 @@ impl Ambient {
 
     /// Runs the per-tick wave/prop/foam chain. The holiday overlay is
     /// drawn separately so the director can place it after the wipe
-    /// sprite, matching the original frame ordering.
+    /// sprite.
     pub fn tick(
         &mut self,
         render: &mut Render,
@@ -1132,6 +1211,8 @@ impl Ambient {
         Ok(())
     }
 
+    /// Forces a full redraw of waves, drifters, props, and foam,
+    /// ignoring coverage gating.
     pub fn forced_pass(
         &mut self,
         render: &mut Render,
@@ -1164,6 +1245,7 @@ impl Ambient {
         Ok(())
     }
 
+    /// Redraws the holiday overlay unconditionally.
     pub fn forced_holiday(
         &mut self,
         render: &mut Render,
@@ -1180,6 +1262,7 @@ impl Ambient {
         result
     }
 
+    /// Advances the wave pass; wave motion only steps on water ticks.
     pub fn wave_pass(
         &mut self,
         render: &mut Render,
@@ -1292,8 +1375,8 @@ impl Ambient {
             if kind == 0 {
                 let x = self.waves[index].x;
                 let y = self.waves[index].y;
-                // the original publishes a two-pixel span immediately plus a
-                // one-pixel queued present; both land in this rect
+                // A glint paints a two-pixel span now and queues a
+                // one-pixel present later; both land inside this rect.
                 let dot = Rect::new(x, y, 2, 1);
                 let width = render.buffers.width;
                 let height = render.buffers.height;
@@ -1409,6 +1492,8 @@ impl Ambient {
         Ok(())
     }
 
+    /// Spawns and moves drifters; sprites mirror against the wind and
+    /// retire once off-screen.
     pub fn drifter_pass(&mut self, render: &mut Render, rng: &mut Rng) -> Result<(), Error> {
         if self.modes.scene_mode == SceneMode::Indoor {
             return Ok(());
@@ -1561,6 +1646,8 @@ impl Ambient {
         Ok(())
     }
 
+    /// Redraws animated props when the phase counter rotates or a
+    /// pending present covers them.
     pub fn prop_pass(&mut self, render: &mut Render, master: &mut Master) -> Result<(), Error> {
         if self.modes.scene_mode == SceneMode::Indoor {
             return Ok(());
@@ -1614,6 +1701,7 @@ impl Ambient {
         Ok(())
     }
 
+    /// Draws the foam band at the level derived from the story day.
     pub fn foam_pass(
         &mut self,
         render: &mut Render,
@@ -1679,6 +1767,7 @@ impl Ambient {
         Ok(())
     }
 
+    /// Draws the holiday overlay anchored to the scene origin.
     pub fn holiday_pass(&mut self, render: &mut Render, forced: bool) -> Result<(), Error> {
         if self.modes.scene_mode == SceneMode::Indoor {
             return Ok(());
@@ -1734,6 +1823,7 @@ impl Ambient {
     }
 }
 
+/// Blits a shared-set frame at `(x, y)` when the index exists.
 fn draw_shared_raw(
     render: &mut Render,
     dest: BufferId,
@@ -1756,6 +1846,7 @@ fn find_prop(variant: u8, id: u8) -> Option<PropDef> {
     defs.iter().find(|prop| prop.id == id).copied()
 }
 
+/// Redraws one prop at its current animation counter.
 fn refresh_prop_raw(
     ambient: &Ambient,
     assets: &AmbientAssets,
@@ -1776,6 +1867,9 @@ fn refresh_prop_raw(
     let _ = blit_raw(render, dest, frame, x, y, BlitFlags::default());
 }
 
+/// Clipped refresh of the scenery and prop frames overlapping `rect`.
+/// `effect_mode` enables the fuller variant-specific refresh; without
+/// it only the trunk overlap above the waterline is redrawn.
 fn detail_pass(
     ambient: &Ambient,
     assets: &AmbientAssets,

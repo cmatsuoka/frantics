@@ -1,5 +1,9 @@
+//! Rectangle geometry and dirty-rect tracking for the framebuffer. All spans
+//! saturate rather than overflow so hostile coordinates cannot panic.
+
 use alloc::vec::Vec;
 
+/// Axis-aligned rectangle in pixel coordinates; empty when `w` or `h` is <= 0.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
@@ -69,6 +73,8 @@ impl Rect {
         Rect::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
     }
 
+    /// True when the rects overlap *or share an edge*; adjacency matters so
+    /// neighboring dirty regions coalesce into one blit.
     pub fn touches_or_overlaps(&self, other: &Rect) -> bool {
         if self.is_empty() || other.is_empty() {
             return false;
@@ -84,6 +90,9 @@ pub fn clip_rect(rect: Rect, bounds: Rect) -> Option<Rect> {
     rect.intersect(&bounds)
 }
 
+/// Clip `rect` to `bounds` and fold it into `dirty`, merging with every
+/// touching or overlapping entry. Unions can expose fresh overlaps, so the
+/// scan repeats until the list stabilizes.
 pub fn merge_dirty(dirty: &mut Vec<Rect>, rect: Rect, bounds: Rect) {
     let Some(mut merged) = clip_rect(rect, bounds) else {
         return;

@@ -1,3 +1,7 @@
+//! TTM sprite engine: executes TTM page streams (sequences of instruction
+//! records) against sprite instances, driving per-sprite animation state.
+//! All drawing and asset access goes through the [`TtmHost`] hooks.
+
 use alloc::vec::Vec;
 
 use antics_assets::bmp::{BitmapSet, Frame};
@@ -9,10 +13,13 @@ use crate::palette::Palette;
 use crate::render::BlitFlags;
 use crate::rng::Rng;
 
+/// Fixed-size resource cell counts held by every object: loaded bitmap sets,
+/// palettes, captured regions, and resource-selection flags.
 pub const FRAME_SLOTS: usize = 6;
 pub const PALETTE_SLOTS: usize = 6;
 pub const CAPTURE_SLOTS: usize = 12;
 pub const RESOURCE_SLOTS: usize = 6;
+/// Text slots addressed by the F1xx opcode family.
 pub const TEXT_SLOTS: usize = 9;
 
 pub const DEFAULT_WIDTH: i32 = 640;
@@ -20,21 +27,29 @@ pub const DEFAULT_HEIGHT: i32 = 480;
 pub const DEFAULT_DISPLAY_MODE: u8 = 3;
 pub const DEFAULT_DEPTH: u8 = 2;
 
+/// Spawn opcodes: a page led by one of these is reachable by sprite id.
 pub const OP_RESOURCE_1101: u16 = 0x1101;
 pub const OP_RESOURCE_1111: u16 = 0x1111;
+/// Legacy text/play opcodes normalized to their C0xx equivalents.
 pub const OP_ALIAS_TEXT: u16 = 0xC051;
 pub const OP_ALIAS_DRAW: u16 = 0xC061;
 
 const OP_PAGE_END: u16 = 0x0FF0;
 
+/// Recursion budget for nested page streams (0x3003), so cyclic
+/// self-references terminate instead of overflowing the stack.
 const MAX_RUN_DEPTH: u32 = 256;
 
+/// The spawn record leading a page: which opcode marked it and the sprite
+/// id it binds.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SpawnEntry {
     pub class: u16,
     pub id: u16,
 }
 
+/// A sprite spawn collected from a 0x1111 record, with the object key and
+/// page it came from.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SpriteRegistration {
     pub key: u16,
@@ -42,6 +57,7 @@ pub struct SpriteRegistration {
     pub page: u16,
 }
 
+/// One decoded page plus its leading spawn info (if any).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageEntry {
     pub spawn: Option<SpawnEntry>,
@@ -58,6 +74,7 @@ impl PageEntry {
     }
 }
 
+/// Recognizes a page-leading spawn record; anything else yields no spawn.
 fn spawn_entry(record: &TtmRecord) -> Option<SpawnEntry> {
     let TtmRecord::Words { opcode, payload } = record else {
         return None;
@@ -74,6 +91,8 @@ fn spawn_entry(record: &TtmRecord) -> Option<SpawnEntry> {
     })
 }
 
+/// One loaded bitmap cell: the asset name and its frames; an overlay plane
+/// marks the set as "alternate" for mirror-suppression rules.
 #[derive(Clone, Debug)]
 pub struct FrameSlot {
     pub name: Vec<u8>,
@@ -86,12 +105,15 @@ impl FrameSlot {
     }
 }
 
+/// A frame paired with its slot's alternate flag, for blit flag decisions.
 #[derive(Copy, Clone, Debug)]
 pub struct FrameEntry<'a> {
     pub frame: &'a Frame,
     pub alternate: bool,
 }
 
+/// A saved screen region: the captured rectangle plus its pixel copy, if
+/// the capture succeeded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureSlot {
     pub rect: Rect,
@@ -108,6 +130,8 @@ impl CaptureSlot {
     }
 }
 
+/// A loaded TTM asset: its page table, spawn registrations, and the fixed
+/// resource cells scripts can load into and free from.
 #[derive(Clone, Debug)]
 pub struct TtmObject {
     pub key: u16,
@@ -132,6 +156,8 @@ impl TtmObject {
         Self::from_pages(key, name, ttm.page_count, pages)
     }
 
+    /// Builds the page table and collects 0x1111 spawn registrations from
+    /// every page; pages may be absent (holes) without failing.
     pub fn from_pages(key: u16, name: &[u8], page_count: u16, pages: Vec<Option<TtmPage>>) -> Self {
         let count = page_count as usize;
         let mut table = Vec::with_capacity(count);
@@ -182,6 +208,8 @@ impl TtmObject {
         &self.spawns
     }
 
+    /// Page index for a sprite id, by scanning page-leading spawns; -1 if
+    /// not found or a preceding page is missing.
     pub fn lookup(&self, id: u16) -> i32 {
         for index in 0..self.page_count as usize {
             let Some(entry) = self.pages.get(index).and_then(Option::as_ref) else {
@@ -294,6 +322,8 @@ impl TtmObject {
     }
 }
 
+/// All loaded objects, keyed for lookup; the entry point for ticking
+/// sprite nodes against them.
 #[derive(Clone, Debug, Default)]
 pub struct ObjectRegistry {
     objects: Vec<TtmObject>,
@@ -351,6 +381,14 @@ impl ObjectRegistry {
         }
     }
 
+    /// Ticks one node if its object is still registered; a missing object
+    /// is a no-op rather than an error.
+    ///
+    /// One animation step for a sprite: reloads the node's pen and clip into
+    /// shared state, runs its current page, then advances according to play
+    /// state (countdown decrements, retired nodes expire on their deadline).
+    /// A stream that fails to resolve sends most nodes back to their base page
+    /// in the finished state; type-5 nodes stay where they are.
     pub fn tick_node(
         &mut self,
         node: &mut TtmNode,
@@ -366,6 +404,8 @@ impl ObjectRegistry {
     }
 }
 
+/// The three scene layers scripts copy between (compose = working buffer,
+/// shown = presented image, background = frozen backdrop).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Layer {
     Compose,
@@ -374,6 +414,7 @@ pub enum Layer {
 }
 
 impl Layer {
+    /// Maps a script's layer selector word; unknown selectors mean shown.
     pub fn from_selector(selector: u16) -> Self {
         match selector {
             0 => Self::Compose,
@@ -384,6 +425,9 @@ impl Layer {
     }
 }
 
+/// Everything a TTM script can ask of the outside world: asset loading,
+/// drawing primitives, layer copies, palette publication, and file hooks.
+/// Defaults are inert so hosts only override what they support.
 pub trait TtmHost {
     fn load_backdrop(&mut self, name: &[u8]) -> bool {
         let _ = name;
@@ -507,6 +551,7 @@ pub trait TtmHost {
     }
 }
 
+/// A clip window saved on a node, restored whenever the node ticks.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoredClip {
     pub left: i32,
@@ -516,19 +561,27 @@ pub struct StoredClip {
     pub enabled: bool,
 }
 
+/// Per-sprite animation state: which object/page it runs, its play state
+/// and timing, and the resource cells and pens scripts have set on it.
 #[derive(Clone, Debug)]
 pub struct TtmNode {
     pub object_key: u16,
     pub payload: u16,
     pub base_page: i32,
+    /// Next page to jump to; -1 means "advance normally".
     pub pending_page: i32,
     pub current_page: i32,
+    /// Page the node last executed from, or -1 after an idle tick.
     pub last_armed: i32,
+    /// Set when a lookup resolved to the page already being displayed.
     pub marker: bool,
+    /// While latched, effect opcodes are skipped and only state changes run.
     pub idle_latch: bool,
+    /// 1 running, 2 counting down, 3 retiring, 4 finished, 5 held.
     pub play_state: u8,
     pub node_type: u8,
     pub countdown: u16,
+    /// Frame at which a retiring node gives up; 0 means no deadline.
     pub retire_deadline: u32,
     pub interval: i32,
     pub deadline: u32,
@@ -585,6 +638,8 @@ impl TtmNode {
     }
 }
 
+/// Outcome of one node tick: whether a page ran, which one, whether it
+/// finished cleanly, and whether the node advanced to a new page.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct NodeTick {
     pub ran: bool,
@@ -606,6 +661,8 @@ impl Default for NodeTick {
     }
 }
 
+/// The palette most recently published by any object, so a full-screen
+/// refresh can republish it even when another object runs the refresh.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishedPalette {
     pub key: u16,
@@ -613,6 +670,9 @@ pub struct PublishedPalette {
     pub palette: Palette,
 }
 
+/// Shared engine state across all nodes: canvas geometry, pen colors,
+/// staging text, the active file, and per-stream results (lookup, interval,
+/// reposition) read back by the ticking node.
 #[derive(Clone, Debug)]
 pub struct TtmState {
     pub canvas_width: i32,
@@ -634,9 +694,11 @@ pub struct TtmState {
     pub published_palette: Option<PublishedPalette>,
     pub active_file: Option<Vec<u8>>,
     pub text_slots: [Vec<u8>; TEXT_SLOTS],
+    /// Two text staging buffers written by C0xx text opcodes.
     pub staging_a: Vec<u8>,
     pub staging_b: Vec<u8>,
     pub deferred_load: bool,
+    /// Scroll position and width bound used by the B0xx scroll opcodes.
     pub scroll_offset: u32,
     pub row_cull_bound: i32,
 }
@@ -704,6 +766,8 @@ fn record_opcode(record: &TtmRecord) -> u16 {
     }
 }
 
+/// Default trail blit for effect opcodes; suppressed while blanked or for
+/// degenerate rects. The `restore` hint marks high-color modes.
 fn default_blit(host: &mut dyn TtmHost, state: &TtmState, x: i32, y: i32, w: i32, h: i32) {
     if state.default_blit_suppressed || w <= 0 || h <= 0 {
         return;
@@ -717,17 +781,21 @@ fn present_fill_rect(host: &mut dyn TtmHost, rect: Rect) {
     }
 }
 
-// The original skips fill steps whose rectangle is thinner than 3 pixels.
+// Fill steps thinner than 3 pixels present nothing at all.
 fn present_guarded_fill_rect(host: &mut dyn TtmHost, rect: Rect) {
     if rect.w >= 3 && rect.h >= 3 {
         present_fill_rect(host, rect);
     }
 }
 
+/// True for the Axxx "window" effect family (high nibble 0xA).
 fn is_a_window(opcode: u16) -> bool {
     opcode & 0xF000 == 0xA000
 }
 
+/// Shifts coordinates by the active gate or panorama origin. While a page
+/// stream is nested, window-family ops also shift by the gate origin set by
+/// 0x3003; a few ops keep their own absolute coordinates and are exempt.
 fn apply_gate_origins(
     state: &TtmState,
     opcode: u16,
@@ -770,6 +838,8 @@ fn apply_gate_origins(
     }
 }
 
+/// Normalizes a record into (opcode, up to 7 words, optional text), folding
+/// the legacy 0x1301/0x1311 opcodes onto their C0xx equivalents.
 fn extract_record(record: &TtmRecord) -> (u16, [Option<u16>; 7], Option<Vec<u8>>) {
     let mut opcode = record_opcode(record);
     if opcode == 0x1301 {
@@ -790,6 +860,8 @@ fn extract_record(record: &TtmRecord) -> (u16, [Option<u16>; 7], Option<Vec<u8>>
     (opcode, words, text)
 }
 
+/// Executes every record of one page in order until the page-end sentinel;
+/// returns false if the page is missing or the depth budget is exhausted.
 pub fn run_page_stream(
     object: &mut TtmObject,
     node: &mut TtmNode,
@@ -880,6 +952,8 @@ fn run_page_stream_at(
     true
 }
 
+/// Main opcode dispatch for non-window records. Returns false for unknown
+/// opcodes so the caller can try the F1xx text-slot fallback.
 #[allow(clippy::too_many_arguments)]
 fn main_dispatch(
     opcode: u16,
@@ -990,6 +1064,7 @@ fn main_dispatch(
         }
         0x2022 => {
             if !idle {
+                // Random delay in [x, y] instead of a fixed interval.
                 let lo = x as i32;
                 let hi = y as i32;
                 let span = hi.saturating_sub(lo);
@@ -1185,6 +1260,8 @@ fn main_dispatch(
     true
 }
 
+/// F1xx family: stores text into the slot picked by the opcode and clears
+/// all higher slots, so only the newest assignment stays visible.
 fn f1xx_fallback(opcode: u16, text: &[u8], state: &mut TtmState) {
     if !(0xF10F..=0xF19F).contains(&opcode) {
         return;
@@ -1201,6 +1278,8 @@ fn f1xx_fallback(opcode: u16, text: &[u8], state: &mut TtmState) {
     }
 }
 
+/// Axxx effect opcodes: pixels, lines, rects, ellipses, frame blits, and
+/// the capture/file effects; each presents its own dirty rect afterwards.
 #[allow(clippy::too_many_arguments)]
 fn a_class_effect(
     opcode: u16,
@@ -1320,6 +1399,8 @@ fn a_class_effect(
     let _ = (node, p6);
 }
 
+/// Wipe/fill variants of the rect-effect family (0xA0xx): each arm emits a
+/// sequence of present bands rather than drawing pixels itself.
 #[allow(clippy::too_many_arguments)]
 fn a_range_family1(
     opcode: u16,
@@ -1423,6 +1504,7 @@ fn a_range_family1(
     }
 }
 
+/// A2xx family: draws the text stored in the slot selected by the opcode.
 fn a_range_family2(opcode: u16, x: i32, y: i32, state: &TtmState, host: &mut dyn TtmHost) {
     let index = ((opcode - 0xA204) >> 4) as usize;
     let text = if index < TEXT_SLOTS {
@@ -1437,6 +1519,8 @@ fn a_range_family2(opcode: u16, x: i32, y: i32, state: &TtmState, host: &mut dyn
     }
 }
 
+/// Second pass for window-family opcodes: issues the default trail blit
+/// covering the area the effect touched, with per-opcode extents.
 #[allow(clippy::too_many_arguments)]
 fn a_window_stage(
     opcode: u16,
@@ -1535,6 +1619,9 @@ fn a_window_stage(
     }
 }
 
+/// Moves to the next page once the interval deadline passed (wrap-safe:
+/// the deadline counts as reached only within half the counter range);
+/// a pending lookup jump takes precedence over sequential advance.
 fn advance_page(node: &mut TtmNode, frame_counter: u32) -> bool {
     if node.interval != 0 {
         if frame_counter.wrapping_sub(node.deadline) >= 0x8000_0000 {

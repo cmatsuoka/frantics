@@ -1,13 +1,20 @@
+//! Password obfuscation and exit gating. Stored passwords use a weak XOR
+//! plus offset cipher (only for obfuscation, not security); the exit guard
+//! decides whether user input means "prompt for password" or "quit".
+
 use alloc::vec::Vec;
 
 use crate::host::InputEvent;
 
 pub const PASSWORD_FIELD_BYTES: usize = 40;
 pub const PASSWORD_MAX_PLAIN: usize = PASSWORD_FIELD_BYTES - 1;
+/// Mouse travel (manhattan distance) beyond this counts as an exit drag.
 pub const DRAG_THRESHOLD: i32 = 3;
 
 const KEY: &[u8] = b"Dynamix, JTP - Jeff Tunnell Productions";
 
+/// Encodes `plain` with the key stream, NUL-terminated, truncated to the
+/// field capacity and key length.
 pub fn encode(plain: &[u8]) -> Vec<u8> {
     let len = plain.len().min(PASSWORD_MAX_PLAIN).min(KEY.len());
     let mut out = Vec::with_capacity(len + 1);
@@ -18,6 +25,7 @@ pub fn encode(plain: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Inverse of [`encode`]; stops at the first NUL byte.
 pub fn decode(stored: &[u8]) -> Vec<u8> {
     let body = stored.split(|&byte| byte == 0).next().unwrap_or(&[]);
     let len = body.len().min(PASSWORD_MAX_PLAIN).min(KEY.len());
@@ -28,6 +36,7 @@ pub fn decode(stored: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Compares `plain` against a stored encoding without decoding it back.
 pub fn verify(plain: &[u8], stored: &[u8]) -> bool {
     let encoded = encode(plain);
     let encoded_body = &encoded[..encoded.len().saturating_sub(1)];
@@ -39,13 +48,18 @@ pub fn password_set(stored: &[u8]) -> bool {
     !stored.split(|&byte| byte == 0).next().unwrap_or(&[]).is_empty()
 }
 
+/// What the host should do in response to an exit attempt.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ExitAction {
     Ignore,
+    /// A password is set: ask the user for it before closing.
     Prompt,
     Close,
 }
 
+/// Watches input for exit gestures and enforces the password gate. While
+/// the gate is active further gestures are ignored until resolved or
+/// cancelled.
 pub struct ExitGuard {
     stored: Vec<u8>,
     drag_origin: Option<(i32, i32)>,
@@ -58,9 +72,8 @@ impl ExitGuard {
         Self {
             stored,
             drag_origin: None,
-            // A screensaver-style drag gesture has no meaning in a browser
-            // page, so the web build starts with it disabled; other hosts
-            // can enable it again.
+            // Drag-to-exit has no meaning on the web target, so it starts
+            // disabled there; other hosts can enable it again.
             drag_exit: !cfg!(target_arch = "wasm32"),
             gate_active: false,
         }
@@ -132,6 +145,8 @@ impl ExitGuard {
         }
     }
 
+    /// Closes the gate and reports whether the typed password matched.
+    /// Resolving without an active gate returns false.
     pub fn resolve_gate(&mut self, attempt: Option<&[u8]>) -> bool {
         if !self.gate_active {
             return false;

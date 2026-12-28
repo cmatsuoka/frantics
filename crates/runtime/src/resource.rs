@@ -1,3 +1,6 @@
+//! Loading and caching of pack resources (palettes, scene bitmaps, and
+//! animation frames) through a host-provided [`AssetSource`].
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -11,8 +14,10 @@ use crate::palette::Palette;
 
 pub const SCENE_WIDTH: u16 = 640;
 pub const SCENE_HEIGHT: u16 = 480;
+/// Height of backdrop-only scenes drawn behind a full-height foreground.
 pub const BACKDROP_HEIGHT: u16 = 350;
 
+/// True for the scene geometries the renderer can handle.
 pub fn is_supported_scene(scr: &Scr) -> bool {
     scr.width == SCENE_WIDTH && (scr.height == SCENE_HEIGHT || scr.height == BACKDROP_HEIGHT)
 }
@@ -48,6 +53,8 @@ pub fn load_bitmap(source: &dyn AssetSource, name: &str) -> Result<BitmapSet, Er
     Ok(BitmapSet::parse(payload)?)
 }
 
+/// Memoizes loaded resources by normalized name so repeated lookups reuse
+/// decoded data instead of re-parsing.
 #[derive(Clone, Debug, Default)]
 pub struct ResourceCache {
     palettes: Vec<(String, Palette)>,

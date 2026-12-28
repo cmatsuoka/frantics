@@ -1,3 +1,10 @@
+//! Additive table RNG: a fixed 56-word state with two read taps a constant
+//! 31 slots apart. Each step outputs `table[j] + table[i]` (wrapping) and
+//! stores it over `table[j]`, then both taps advance. Seed and tap positions
+//! are part of the spec'd sequence, so scenes pick the same props and
+//! variations in the same order across runs.
+
+/// Fixed initial state; never mutated except by [`Rng::next_u16`] itself.
 const SEED: [u16; 56] = [
     0xDD23, 0x9533, 0xF3CD, 0x4BC2, 0xF7E2, 0xA2DF, 0xAA70, 0x60AA, 0x144B, 0x8948, 0x192A, 0x6B0D,
     0x9E0B, 0xFBF1, 0x8607, 0x465D, 0xEAF4, 0x69FD, 0x6C44, 0x1B27, 0xDB71, 0xE38F, 0xABB4, 0xDC47,
@@ -10,6 +17,8 @@ const TABLE_LEN: usize = 56;
 const TAP_I: u8 = 24;
 const TAP_J: u8 = 55;
 
+/// Streaming generator; cloning duplicates the full state so forks stay
+/// deterministic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rng {
     table: [u16; TABLE_LEN],
@@ -37,6 +46,8 @@ impl Rng {
         (self.i, self.j)
     }
 
+    /// One generator step: output `table[j] + table[i]`, store it at `j`,
+    /// advance both taps (wrapping at 56).
     pub fn next_u16(&mut self) -> u16 {
         let out = self.table[self.j as usize].wrapping_add(self.table[self.i as usize]);
         self.table[self.j as usize] = out;

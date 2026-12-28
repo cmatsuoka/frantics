@@ -1,4 +1,10 @@
 #![cfg_attr(not(test), no_std)]
+//!
+//! Frantics runtime engine. Host-provided time and assets drive a director
+//! that schedules scenes, TTM/ADS scripts, ambient effects, and sound.
+//! Drawing goes exclusively through an indexed [`Framebuffer`] plus dirty
+//! rectangles, so presenters never see script semantics and no platform I/O
+//! happens here.
 
 extern crate alloc;
 

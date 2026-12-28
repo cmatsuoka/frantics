@@ -1,3 +1,10 @@
+//! Content-table-driven playlist scheduling and scene transitions.
+//!
+//! The scheduler picks records from a recipe pool under a cost budget,
+//! emits the resulting playlist, and drives the wipe animator that steps
+//! between scenes through bands. All selection data lives in the content
+//! tables, so an edited pack schedules without engine changes.
+
 use alloc::vec::Vec;
 
 use crate::error::Error;
@@ -10,37 +17,57 @@ use crate::tables::{
 };
 use crate::time::Master;
 
+/// Scenes are numbered 1..=SCENE_COUNT in the content tables.
 pub const SCENE_COUNT: usize = 6;
+/// Horizontal strips (0..7) a scene is divided into for wipe steps.
 pub const BAND_COUNT: u8 = 8;
+/// Number of wipe tables, indexed by wipe id.
 pub const WIPE_ID_COUNT: usize = 35;
+/// Hard cap on playlist length.
 pub const PLAYLIST_MAX: usize = 298;
+/// Cost units available for a single playlist build.
 pub const BUILDER_BUDGET: i32 = 300;
 
+/// Record state bit: armed (in the current playlist, not yet run).
 pub const ARMED: u16 = 0x8000;
+/// Scratch bit marking records eligible in the latest selection scan.
 pub const ELIGIBLE: u16 = 0x4000;
+/// Session-mask sentinel: no modes folded yet, everything compatible.
 pub const MASK_ALL: u16 = 0xFFFF;
 
+/// Sentinel word ending an option-list section.
 const OPTION_KEY_END: u16 = 0xfff9;
+/// Record flag bits naming the selection kinds a record takes part in.
 const SPECIAL_KIND: u8 = 0x80;
 const PRIMARY_KIND: u8 = 4;
 const FIRST_KIND: u8 = 1;
 const FILLER_KIND: u8 = 2;
 
+/// One selectable record from the recipe pool. Gates decide the scene and
+/// band a record starts in; commits decide where it lands when it finishes.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recipe {
+    /// Unique record id; a zero id terminates the pool.
     pub id: u16,
+    /// Relative selection weight.
     pub weight: u8,
+    /// Scene/band applied when the record activates.
     pub gate_scene: u8,
     pub gate_band: i8,
+    /// Scene/band applied when the record completes.
     pub commit_scene: u8,
     pub commit_band: i8,
+    /// Budget units consumed while the record runs.
     pub cost: i8,
+    /// Inclusive/exclusive time-slot range the record fits.
     pub slot_lo: i8,
     pub slot_hi: i8,
+    /// Story marker value; 0 marks an ordinary record.
     pub special: i8,
     pub flags: u16,
     pub state: u16,
     pub type_id: u8,
+    /// Content sub-classification; records with sub_id 0 are never selected.
     pub sub_id: u8,
 }
 
@@ -72,6 +99,8 @@ impl Recipe {
     }
 }
 
+/// Where a wipe leads: the band it drives toward, and the band and scene it
+/// settles on once done.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct WipeParam {
     pub target_band: u8,
@@ -79,14 +108,20 @@ pub struct WipeParam {
     pub next_scene: u8,
 }
 
+/// One sprite placement step of a wipe.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct WipeEntry {
+    /// Object index (low 15 bits of the packed word).
     pub obj_index: u16,
+    /// Mirror flag (high bit of the packed word).
     pub mirror: bool,
+    /// Pixel offset of the placement.
     pub dx: i16,
     pub dy: i16,
 }
 
+/// Decoded scheduling sections of the content tables: recipe pool, scene
+/// transition matrix, option lists, and the wipe data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduleTables {
     recipes: Vec<Recipe>,
@@ -104,6 +139,8 @@ fn read_u16(data: &[u8], offset: usize) -> Option<u16> {
 }
 
 impl ScheduleTables {
+    /// Validates section sizes and cross-references; any mismatch is an
+    /// `InvalidTables` error.
     pub fn from_tables(tables: &Tables) -> Result<Self, Error> {
         let recipes = parse_recipes(
             tables
@@ -160,6 +197,8 @@ impl ScheduleTables {
         &self.option_lists
     }
 
+    /// Option-list index for a scene-to-scene transition. Scene ids are
+    /// 1-based and a zero matrix entry means no list is defined.
     pub fn transition_list(&self, from: u8, to: u8) -> Option<usize> {
         if !(1..=SCENE_COUNT as u8).contains(&from) || !(1..=SCENE_COUNT as u8).contains(&to) {
             return None;
@@ -184,6 +223,8 @@ impl ScheduleTables {
         self.wipe_rows.get(id as usize).map(Vec::as_slice)
     }
 
+    /// Wipe id pair for a scene: entry 0 applies while a wipe stays on the
+    /// base scene, entry 1 once it has moved away.
     pub fn scene_wipe_ids(&self, scene: u8) -> Option<[u8; 2]> {
         if !(1..=SCENE_COUNT as u8).contains(&scene) {
             return None;
@@ -192,6 +233,7 @@ impl ScheduleTables {
     }
 }
 
+// A zero record id ends the pool; trailing rows are ignored.
 fn parse_recipes(section: &[u8]) -> Result<Vec<Recipe>, Error> {
     if section.len() % 17 != 0 {
         return Err(Error::InvalidTables);
@@ -293,16 +335,21 @@ fn parse_scene_wipes(section: &[u8]) -> Result<[[u8; 2]; SCENE_COUNT], Error> {
     Ok(scene_wipes)
 }
 
+/// Maps an HHMM-style time bucket into one of 16 schedule slots.
 pub fn hour_hash(value: u32) -> u8 {
     (((value / 50) + ((value % 100) / 30) + 14) % 16) as u8
 }
 
+/// Slot the schedule runs in at `now`, offset from the configured start
+/// time so the selection rotates through the day in half-hour steps.
 pub fn time_seed(now: Hm, start_time: u16) -> u8 {
     let bucket = now.hour as u32 * 100 + if now.minute >= 30 { 30 } else { 0 };
     let start = start_time as u32;
     (hour_hash(bucket) + 16 - hour_hash(start)) % 16
 }
 
+/// Special-calendar code for the date: late October, Christmas week, the
+/// New Year window, and mid-March each get a code; 0 is an ordinary day.
 pub fn holiday_code(month: u8, day: u8) -> u8 {
     if month == 10 && day > 28 {
         1
@@ -319,6 +366,8 @@ pub fn holiday_code(month: u8, day: u8) -> u8 {
     }
 }
 
+/// Outcome of a rebuild: the slot and holiday inputs, leftover budget,
+/// special-record bookkeeping, and the first record's gate.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct BuildInfo {
     pub slot: u8,
@@ -330,6 +379,8 @@ pub struct BuildInfo {
     pub first_band: i8,
 }
 
+/// Playlist builder and scene transition animator over the recipe pool.
+/// Owns the selection RNG so builds replay deterministically.
 #[derive(Clone, Debug)]
 pub struct Scheduler {
     tables: ScheduleTables,
@@ -343,9 +394,12 @@ pub struct Scheduler {
     playlist: Vec<usize>,
     folded: Vec<(u16, u16)>,
     cursor: usize,
+    /// Requested destination scene; `scene` holds the live scene while a
+    /// wipe is in flight.
     base_scene: u8,
     scene: u8,
     band: u8,
+    /// Band to adopt once the wipe reaches its target band.
     pending_band: Option<i8>,
     wipe_target_band: u8,
     wipe_post_band: u8,
@@ -499,6 +553,10 @@ impl Scheduler {
         self.sprite
     }
 
+    /// Day-rollover bookkeeping: advances the story-day counter when the
+    /// date changed, wraps it after the 11-day cycle, and lets a completed
+    /// special record push the introduction marker forward. Clears the
+    /// special flag either way.
     pub fn reconcile(&mut self, settings: &mut Settings, date: Date, completed: bool) {
         let changed = settings.current_year != date.year
             || settings.current_month != date.month as u16
@@ -521,6 +579,9 @@ impl Scheduler {
         self.special_flag = false;
     }
 
+    /// Mode-compatibility check between a record's declared state bits and
+    /// the session mask folded so far. The bit groups and their exclusions
+    /// follow the spec's selection rules.
     fn compat(mask: u16, state: u16) -> bool {
         if mask == MASK_ALL {
             return true;
@@ -566,6 +627,9 @@ impl Scheduler {
         true
     }
 
+    /// Accumulates a record's mode bits into the session mask. An all-ones
+    /// state+flags pair resets the mask to unrestricted; otherwise the first
+    /// constrained record starts accumulation from zero.
     fn fold_mask(&mut self, flags: u16, state: u16) {
         self.folded.push((flags, state));
         if state == MASK_ALL && flags == MASK_ALL {
@@ -594,6 +658,9 @@ impl Scheduler {
         }
     }
 
+    /// Rolls one RNG draw against cumulative weights scaled by 655 (one
+    /// weight unit is about one percent); returns the 1-based index hit, or
+    /// 0 if a weight is zero or the roll falls past the end.
     fn dice(&mut self, weights: &[u8]) -> u8 {
         let mut roll = self.rng.next_u16() as u32;
         for (index, &weight) in weights.iter().enumerate() {
@@ -609,6 +676,10 @@ impl Scheduler {
         0
     }
 
+    /// Selects one record of the given kind: scans the pool for eligibility
+    /// (kind flag, non-zero sub-id, slot range, budget headroom, mode
+    /// compatibility) and picks among the eligible set by weight. Special
+    /// records are gated by a 1-in-10 roll and match the story marker.
     fn d50(
         &mut self,
         kind: u8,
@@ -673,6 +744,11 @@ impl Scheduler {
         None
     }
 
+    /// Builds one playlist: optionally a special record, then the primary
+    /// record, then an optional "aside" plus filler records until the budget
+    /// is spent or the playlist is full. Repeatable records may be placed
+    /// several times via a count roll. The primary closes the playlist and
+    /// every selected record is armed; returns the leftover budget.
     pub fn build(&mut self, slot: u8, budget: i32, settings: &mut Settings) -> Result<i32, Error> {
         self.playlist.clear();
         self.folded.clear();
@@ -782,6 +858,9 @@ impl Scheduler {
         Ok(budget)
     }
 
+    /// Reconciles day bookkeeping, rebuilds the playlist for the current
+    /// half-hour slot and date, and seeds scene/band from the first
+    /// record's gate.
     pub fn rebuild(
         &mut self,
         settings: &mut Settings,
@@ -811,6 +890,8 @@ impl Scheduler {
         })
     }
 
+    /// Clears wipe animation state and re-aims the target band at the
+    /// current band.
     pub fn reset_wipe(&mut self) {
         self.wipe_cursor = None;
         self.picked_wipe = None;
@@ -818,6 +899,9 @@ impl Scheduler {
         self.wipe_target_band = self.band;
     }
 
+    /// Requests a destination scene (0 keeps the current one) and band (-1
+    /// keeps the current one). Returns whether the committed scene and band
+    /// already satisfy the request.
     pub fn request(&mut self, scene: u8, band: i8) -> bool {
         if scene != 0 {
             self.base_scene = scene;
@@ -835,6 +919,9 @@ impl Scheduler {
             .copied()
     }
 
+    /// Weighted wipe pick inside one option list: finds the section keyed by
+    /// the source scene (stored as `0 - scene`), then rolls over its
+    /// (wipe, weight) pairs until the roll is covered.
     fn pick_wipe(&mut self, list_index: usize, from_scene: u8) -> Option<u16> {
         let words = self.tables.option_lists.get(list_index)?;
         let key = 0u16.wrapping_sub(from_scene as u16);
@@ -961,9 +1048,9 @@ impl Scheduler {
     }
 
     /// Steps the wipe animator once. The gate paces advancement and
-    /// redraws, matching the original animator: the selected sprite entry
-    /// persists across calls and completion, so it is returned on every
-    /// call until another entry replaces it.
+    /// redraws: the selected sprite entry persists across calls and
+    /// completion, so it is returned on every call until another entry
+    /// replaces it.
     pub fn tick_wipe(&mut self, master: &mut Master) -> Option<WipeEntry> {
         if master.wipe_gate == 0 {
             let aborted = self.advance_wipe();

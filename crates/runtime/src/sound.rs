@@ -1,13 +1,20 @@
+//! FIFO queue of pending wave playback requests. The runtime only records
+//! what should play; the host drains the queue and issues actual sound.
+
 use alloc::vec::Vec;
 
+/// A single pending playback request naming one wave resource.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SoundEvent {
     pub id: u8,
 }
 
+/// Valid wave id range from the spec; ids outside this band are ignored.
 pub const WAVE_ID_MIN: u8 = 1;
 pub const WAVE_ID_MAX: u8 = 25;
 
+/// Tracks which waves are loaded and which playbacks are still pending.
+/// Disabling or unloading a wave drops queued events for it immediately.
 #[derive(Clone, Debug)]
 pub struct SoundQueue {
     enabled: bool,
@@ -30,6 +37,7 @@ impl SoundQueue {
         }
     }
 
+    /// Disabling drops all pending events; re-enabling starts from empty.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
@@ -41,6 +49,7 @@ impl SoundQueue {
         self.enabled
     }
 
+    /// Marks a wave as loaded/unloaded; unloading purges its queued events.
     pub fn set_loaded(&mut self, id: u8, loaded: bool) {
         if (WAVE_ID_MIN..=WAVE_ID_MAX).contains(&id) {
             self.loaded[id as usize] = loaded;
@@ -54,6 +63,8 @@ impl SoundQueue {
         (WAVE_ID_MIN..=WAVE_ID_MAX).contains(&id) && self.loaded[id as usize]
     }
 
+    /// Queues a playback if enabled and the wave is loaded; returns false
+    /// otherwise (id not queued).
     pub fn play(&mut self, id: u8) -> bool {
         if !self.enabled || !self.is_loaded(id) {
             return false;

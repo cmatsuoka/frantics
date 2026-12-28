@@ -1,3 +1,7 @@
+//! ADS gag script engine: loads gag packs, runs their instruction
+//! sequences against TTM sprite instances, and exposes a registry mapping
+//! gag type ids to loadable assets.
+
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -9,13 +13,20 @@ use crate::rng::Rng;
 use crate::tables::{Tables, TAG_ADS_REGISTRY};
 use crate::ttm::{NodeTick, ObjectRegistry, TtmHost, TtmNode, TtmObject, TtmState};
 
+/// Maximum number of gag packs resident at once.
 pub const MAX_SLOTS: usize = 10;
+/// Maximum number of sequences per pack.
 pub const MAX_SEQUENCES: usize = 80;
 
+// Instruction opcodes and sentinel words of the gag bytecode.
+/// Marks a sequence state that has not run yet; cleared on first tick.
 const SETUP_BIT: u16 = 8;
 const SEPARATOR: u16 = 0xFFFF;
+/// Ends an AND-style predicate chain.
 const SECTION_END: u16 = 0x1420;
+/// Joins alternative predicates (OR semantics).
 const THEN: u16 = 0x1430;
+/// Terminates a chance-option list.
 const OPTION_END: u16 = 0x30FF;
 const OP_PLAY_RESTORE: u16 = 0x2000;
 const OP_PLAY: u16 = 0x2005;
@@ -27,6 +38,8 @@ const OP_BRING_FRONT: u16 = 0x4010;
 const OP_CHANCE: u16 = 0x3010;
 const OP_NULL_OPTION: u16 = 0x3020;
 
+/// One spawned sprite instance: a TTM node plus the loop count predicates
+/// read.
 #[derive(Clone, Debug)]
 pub struct GagSprite {
     pub node: TtmNode,
@@ -45,6 +58,7 @@ impl GagSprite {
         self.node.node_type != 6 && matches!(self.node.play_state, 1 | 2 | 3 | 5)
     }
 
+    /// Returns the node to its spawn-time defaults.
     pub fn reset(&mut self) {
         let node = &mut self.node;
         node.current_page = node.base_page;
@@ -67,6 +81,7 @@ impl GagSprite {
     }
 }
 
+/// One decoded gag sequence with precomputed block closings.
 #[derive(Clone, Debug)]
 struct Sequence {
     id: u16,
@@ -74,6 +89,7 @@ struct Sequence {
     close: Vec<Option<usize>>,
 }
 
+/// Opcodes that open a guard block.
 fn is_guard_opcode(word: u16) -> bool {
     matches!(
         word,
@@ -81,6 +97,7 @@ fn is_guard_opcode(word: u16) -> bool {
     )
 }
 
+/// Opcodes that open a conditional section.
 fn is_section_opcode(word: u16) -> bool {
     matches!(
         word,
@@ -102,6 +119,8 @@ fn is_section_opcode(word: u16) -> bool {
     )
 }
 
+/// Pairs each opening guard/section opcode with its closing word using a
+/// stack; a section directly followed by a separator stays unstacked.
 fn compute_closes(items: &[AdsItem]) -> Vec<Option<usize>> {
     #[derive(Copy, Clone, PartialEq, Eq)]
     enum Kind {
@@ -143,6 +162,8 @@ impl Sequence {
     }
 }
 
+/// One loaded gag pack: TTM objects, the sprite instances they spawn, and
+/// the sequences that drive them.
 struct GagSlot {
     objects: ObjectRegistry,
     sprites: Vec<GagSprite>,
@@ -164,6 +185,9 @@ fn find_sprite(sprites: &[GagSprite], key1: u16, key2: u16) -> Option<usize> {
 }
 
 impl GagSlot {
+    /// Parses the pack header, loads each object's payload through the
+    /// source, and spawns its sprite instances; any failure rejects the
+    /// whole pack.
     fn load(ads: Ads, source: &dyn AssetSource) -> Option<Self> {
         let Ads {
             res,
@@ -215,6 +239,8 @@ impl GagSlot {
         })
     }
 
+    /// Decodes the sequences once, records which sprites each sequence
+    /// plays, and initializes per-sequence states.
     fn build(&mut self) {
         if self.built {
             return;
@@ -259,6 +285,9 @@ impl GagSlot {
             .position(|sequence| sequence.id == sub_id)
     }
 
+    /// One frame: applies each sequence's state to its sprites (state 3
+    /// resets them), then runs sequences in the running state from their
+    /// entry point.
     fn tick_scripts(
         &mut self,
         global: u16,
@@ -318,6 +347,8 @@ impl GagSlot {
     }
 }
 
+/// Entry point for pre-armed sequences: resumes after the first 0x0005
+/// marker, or from the top if none appears before the separator.
 fn legacy_start(items: &[AdsItem]) -> usize {
     for (index, item) in items.iter().enumerate() {
         if item.word0 == 0x0005 {
@@ -330,6 +361,8 @@ fn legacy_start(items: &[AdsItem]) -> usize {
     0
 }
 
+/// Borrows a slot's mutable state to execute one sequence's instruction
+/// range.
 struct Runner<'a> {
     sequences: &'a [Sequence],
     sprites: &'a mut Vec<GagSprite>,
@@ -352,6 +385,9 @@ impl Runner<'_> {
         find_sprite(self.sprites, key1, key2)
     }
 
+    /// Evaluates one guard opcode: counter/global/channel comparisons, or
+    /// a relation between the referenced sprite and its play state or loop
+    /// count.
     fn eval_predicate(&self, sequence_index: usize, item: &AdsItem) -> bool {
         let opcode = item.word0;
         let arg = item.payload.first().copied().unwrap_or(0);
@@ -396,6 +432,9 @@ impl Runner<'_> {
         }
     }
 
+    /// Evaluates a predicate chain: THEN words join alternatives (OR),
+    /// SECTION_END words require all predicates (AND); returns the region
+    /// start and the chain result.
     fn eval_chain(
         &self,
         sequence_index: usize,
@@ -461,6 +500,8 @@ impl Runner<'_> {
         }
     }
 
+    /// mode 0 starts playback, negative modes retire after that many
+    /// frames, positive modes count down that many loops.
     fn apply_behavior(&mut self, sprite_index: usize, mode: i16, frame_counter: u32) {
         let Some(sprite) = self.sprites.get_mut(sprite_index) else {
             return;
@@ -478,6 +519,7 @@ impl Runner<'_> {
         sprite.loop_counter = sprite.loop_counter.wrapping_add(1);
     }
 
+    /// Reorders the draw order: to the tail (back) or the head (front).
     fn move_sprite(&mut self, sprite_index: usize, to_tail: bool) {
         if let Some(position) = self
             .order
@@ -493,6 +535,9 @@ impl Runner<'_> {
         }
     }
 
+    /// Executes items in [start, end): sprite ops, sequence control ops,
+    /// weighted chance blocks, and guard/section chains. Returns whether
+    /// execution left the range before its end.
     fn exec_range(
         &mut self,
         sequence_index: usize,
@@ -674,6 +719,8 @@ impl Runner<'_> {
     }
 }
 
+/// Weight word of a chance option; its position depends on the option's
+/// opcode.
 fn option_weight(items: &[AdsItem], index: usize) -> u16 {
     let word_offset = match items[index].word0 {
         OP_PLAY_RESTORE | OP_PLAY => 4,
@@ -683,6 +730,7 @@ fn option_weight(items: &[AdsItem], index: usize) -> u16 {
     word_at_offset(items, index, word_offset)
 }
 
+/// Reads the nth word of an item stream, spanning items as needed.
 fn word_at_offset(items: &[AdsItem], index: usize, mut offset: usize) -> u16 {
     let mut position = index;
     loop {
@@ -701,6 +749,9 @@ fn word_at_offset(items: &[AdsItem], index: usize, mut offset: usize) -> u16 {
     }
 }
 
+/// Runs loaded gag packs: at most MAX_SLOTS resident, one active; scripts
+/// tick against the shared TTM state each frame. Handles are 1-based slot
+/// indices.
 pub struct AdsEngine {
     slots: Vec<Option<GagSlot>>,
     active_slot: Option<usize>,
@@ -730,10 +781,12 @@ impl AdsEngine {
         }
     }
 
+    /// Variable readable by guard opcodes.
     pub fn set_global(&mut self, value: u16) {
         self.global = value;
     }
 
+    /// One of two channel variables readable by guard opcodes.
     pub fn set_channel(&mut self, index: usize, value: u16) {
         if let Some(channel) = self.channels.get_mut(index) {
             *channel = value;
@@ -744,6 +797,7 @@ impl AdsEngine {
         self.ttm_state.set_panorama_origin(x, y);
     }
 
+    /// Parses the payload, spawns its sprites, and reserves a free slot.
     pub fn load(&mut self, source: &dyn AssetSource, name: &[u8]) -> Option<u16> {
         let name = core::str::from_utf8(name).ok()?;
         let payload = source.load(name)?;
@@ -754,6 +808,7 @@ impl AdsEngine {
         Some((slot_index + 1) as u16)
     }
 
+    /// Builds the pack if needed and makes it the active slot.
     pub fn select(&mut self, handle: u16) -> bool {
         let Some(slot_index) = handle.checked_sub(1).map(|value| value as usize) else {
             return false;
@@ -826,10 +881,14 @@ impl AdsEngine {
         self.slots.get(index).and_then(Option::as_ref)
     }
 
+    /// Arms a sequence: its sprites reset and the script runs from the top
+    /// on the next tick.
     pub fn arm(&mut self, sub_id: u16) -> bool {
         self.set_state_a(sub_id, 3)
     }
 
+    /// Sets the sequence state, preserving the setup bit and clearing any
+    /// guard override.
     pub fn set_state_a(&mut self, sub_id: u16, value: u16) -> bool {
         let Some(slot) = self.active_slot_mut() else {
             return false;
@@ -842,6 +901,10 @@ impl AdsEngine {
         true
     }
 
+    /// Sets the sequence state outright and clears any guard override, but
+    /// is ignored while the sequence still holds only its setup bit; unlike
+    /// `set_state_a`, this clears the setup bit along with the rest of the
+    /// state word.
     pub fn set_state_b(&mut self, sub_id: u16, value: u16) -> bool {
         let Some(slot) = self.active_slot_mut() else {
             return false;
@@ -874,6 +937,9 @@ impl AdsEngine {
             .unwrap_or(&[])
     }
 
+    /// One frame: runs armed scripts, then animates each sprite in draw
+    /// order through the TTM engine, retiring sprites whose delay expired.
+    /// Returns whether anything drew.
     pub fn tick(
         &mut self,
         host: &mut dyn TtmHost,
@@ -950,6 +1016,8 @@ impl AdsEngine {
         drew
     }
 
+    /// True when the sequence finished or none of its sprites is live and
+    /// unmarked; a live unmarked sprite keeps it running.
     pub fn done(&self, sub_id: u16) -> bool {
         let Some(slot) = self.active_slot_ref() else {
             return false;
@@ -983,12 +1051,15 @@ impl AdsEngine {
     }
 }
 
+/// One registry row: gag type id, asset name, and the handle once loaded.
 pub struct GagTypeEntry {
     pub id: u16,
     pub name: Vec<u8>,
     pub handle: Option<u16>,
 }
 
+/// Maps gag type ids from the content-table registry to lazily loaded gag
+/// packs; switching types disposes the previously active pack.
 pub struct GagRegistry {
     entries: Vec<GagTypeEntry>,
     active_type: Option<u16>,
@@ -996,6 +1067,8 @@ pub struct GagRegistry {
 }
 
 impl GagRegistry {
+    /// Decodes the registry section: a count, then 15-byte entries (id +
+    /// NUL-padded name).
     pub fn from_tables(tables: &Tables) -> Result<Self, Error> {
         let data = tables.section(TAG_ADS_REGISTRY).ok_or(Error::InvalidTables)?;
         if data.len() < 2 {
@@ -1049,6 +1122,8 @@ impl GagRegistry {
         self.active_entry().map(|entry| entry.name.as_slice())
     }
 
+    /// Loads the type's pack on first use and makes it active, disposing
+    /// any other active type.
     pub fn resolve(&mut self, type_id: u8, source: &dyn AssetSource) -> Option<u16> {
         let type_key = u16::from(type_id);
         if self.active_type != Some(type_key) {

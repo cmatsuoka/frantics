@@ -1,7 +1,15 @@
+//! Indexed drawing primitives and the deferred draw queue.
+//!
+//! Primitives work on palette-index planes (one low nibble per pixel);
+//! scene updates are enqueued as rect copies between planes and flushed in
+//! a fixed order, presenting the shown plane into the output framebuffer.
+
 use crate::dirty::Rect;
 
+/// Low nibble of each byte holds the palette index; high bits are masked.
 pub const PIXEL_MASK: u8 = 0x0F;
 
+/// Inclusive-corner clip window; a disabled window covers the whole canvas.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Clip {
     left: i32,
@@ -61,18 +69,21 @@ impl Clip {
         }
     }
 
+    /// Intersect with the window and the canvas; None if nothing remains.
     pub fn clamp(&self, rect: Rect, width: i32, height: i32) -> Option<Rect> {
         let clipped = rect.intersect(&self.bounds(width, height))?;
         clipped.intersect(&Rect::new(0, 0, width, height))
     }
 }
 
+/// Optional mirroring of source sampling.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlitFlags {
     pub mirror_x: bool,
     pub mirror_y: bool,
 }
 
+/// Indexed source plane plus its dimensions.
 #[derive(Copy, Clone, Debug)]
 pub struct SourceImage<'a> {
     pub width: i32,
@@ -86,6 +97,8 @@ fn surface_len(width: i32, height: i32) -> Option<usize> {
     width.checked_mul(height)
 }
 
+// Plane lengths may be truncated below width*height; only whole rows that
+// actually fit are drawable.
 fn valid_surface(width: i32, height: i32, len: usize) -> Option<Rect> {
     if width <= 0 {
         return None;
@@ -110,6 +123,8 @@ fn extend_touched(touched: &mut Option<(i32, i32, i32, i32)>, x: i32, y: i32) {
     });
 }
 
+/// Fill `rect` with a palette index, clipped to the window; returns the
+/// clipped rect, or None if nothing was drawn or the surface doesn't match.
 pub fn fill_rect(
     dst: &mut [u8],
     width: i32,
@@ -138,6 +153,9 @@ pub fn clear(dst: &mut [u8], color: u8) {
     }
 }
 
+/// Copies a region of `src` so that `src[src_x, src_y]` lands on the origin
+/// of `dst_rect`; source pixels outside `src` are skipped. Returns the rect
+/// actually written.
 pub fn copy_rect(
     dst: &mut [u8],
     width: i32,
@@ -181,6 +199,9 @@ pub fn copy_rect(
     touched_rect(touched)
 }
 
+/// Blits an indexed sprite at (x, y) with optional mirroring. Palette index
+/// 0 is transparent. Returns the bbox of opaque pixels written, or None if
+/// nothing was drawn.
 pub fn blit_sprite(
     dst: &mut [u8],
     width: i32,
@@ -236,9 +257,13 @@ pub fn blit_sprite(
     touched_rect(touched)
 }
 
+/// Number of delay buckets in the draw queue.
 pub const BUCKET_SLOTS: usize = 20;
+/// The only supported draw mode (rect present).
 pub const MODE_PRESENT: u8 = 1;
 
+/// The three scene planes. Ops destined for `Compose` trigger a present of
+/// the `Shown` plane into the framebuffer; other ops copy plane-to-plane.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BufferId {
     Shown = 0,
@@ -252,10 +277,10 @@ impl BufferId {
     }
 }
 
-// Shipped flush-order table. The original table also holds a dormant
-// mode-4 dummy key holding -1; it is unrepresentable as a BufferId and
-// unobservable because queueing rejects any mode other than 1, so it is
-// omitted here.
+/// Order in which (source, dest) bucket pairs are drained each flush.
+// The spec's table also holds a dormant mode-4 dummy key holding -1; it is
+// unrepresentable as a BufferId and unobservable because queueing rejects
+// any mode other than 1, so it is omitted here.
 pub const DEFAULT_FLUSH_ORDER: [(BufferId, BufferId); 6] = [
     (BufferId::Shown, BufferId::Compose),
     (BufferId::Background, BufferId::Shown),
@@ -265,6 +290,7 @@ pub const DEFAULT_FLUSH_ORDER: [(BufferId, BufferId); 6] = [
     (BufferId::Background, BufferId::Compose),
 ];
 
+/// Three equally sized indexed planes composing one scene.
 #[derive(Clone, Debug)]
 pub struct SceneBuffers {
     pub width: i32,
@@ -300,6 +326,7 @@ impl SceneBuffers {
         }
     }
 
+    /// Rect copy between planes; a no-op when both are the same plane.
     pub fn copy(&mut self, source: BufferId, dest: BufferId, rect: Rect) {
         if source == dest {
             return;
@@ -318,6 +345,7 @@ impl SceneBuffers {
     }
 }
 
+/// One queued rect copy from a source plane to a dest plane.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DrawOp {
     pub rect: Rect,
@@ -326,6 +354,7 @@ pub struct DrawOp {
     pub mode: u8,
 }
 
+/// Ops sharing the same (source, dest, delay) triple.
 #[derive(Clone, Debug)]
 struct Bucket {
     source: BufferId,
@@ -334,6 +363,9 @@ struct Bucket {
     ops: alloc::vec::Vec<DrawOp>,
 }
 
+/// Deferred rect-copy queue. Ops are grouped into buckets by
+/// (source, dest, delay); only delay-0 buckets drain on flush, and every
+/// flush ages all delays down by one.
 #[derive(Clone, Debug)]
 pub struct DrawQueue {
     buckets: [Option<Bucket>; BUCKET_SLOTS],
@@ -352,6 +384,9 @@ impl DrawQueue {
         Self::default()
     }
 
+    /// Queues one op: empty rects are dropped, other modes rejected. The
+    /// op lands after the last overlapping op in its bucket so later
+    /// enqueues paint over earlier ones; a full queue is BudgetExceeded.
     pub fn queue(&mut self, op: DrawOp, delay: u16) -> Result<(), crate::error::Error> {
         if op.mode != MODE_PRESENT {
             return Err(crate::error::Error::Unsupported);
@@ -391,6 +426,7 @@ impl DrawQueue {
         Ok(())
     }
 
+    /// True if the pair+delay fits an existing bucket or a free slot.
     pub fn accepts(&self, source: BufferId, dest: BufferId, delay: u16) -> bool {
         let matched = self.buckets.iter().any(|bucket| {
             matches!(bucket, Some(entry) if entry.source == source && entry.dest == dest && entry.delay == delay)
@@ -413,12 +449,15 @@ impl DrawQueue {
         taken
     }
 
+    /// Ages every bucket delay by one (wrapping).
     pub fn age(&mut self) {
         for bucket in self.buckets.iter_mut().flatten() {
             bucket.delay = bucket.delay.wrapping_sub(1);
         }
     }
 
+    /// True if a ready bucket for the pair holds an op whose 8-pixel column
+    /// band overlaps `rect`.
     pub fn overlap(&self, rect: Rect, source: BufferId, dest: BufferId) -> bool {
         self.buckets.iter().flatten().any(|bucket| {
             if bucket.source != source || bucket.dest != dest || bucket.delay != 0 {
@@ -441,6 +480,8 @@ fn intersects(a: &Rect, b: &Rect) -> bool {
     a.intersect(b).is_some()
 }
 
+// Overlap is tested on row bands and 8-pixel column bands, the granularity
+// the queue quantizes ops to.
 fn columns_overlap(a: &Rect, b: &Rect) -> bool {
     if a.is_empty() || b.is_empty() || a.bottom() <= b.y || b.bottom() <= a.y {
         return false;
@@ -452,6 +493,8 @@ fn columns_overlap(a: &Rect, b: &Rect) -> bool {
     a_left <= b_right && b_left <= a_right
 }
 
+/// Scene renderer: the three planes, the active clip window, and the
+/// deferred draw queue.
 pub struct Render {
     pub buffers: SceneBuffers,
     pub clip: Clip,
@@ -467,6 +510,8 @@ impl Render {
         }
     }
 
+    /// Clips an op to the active window, expands it to 8-pixel column
+    /// boundaries, and queues it. Ops that clip away entirely are dropped.
     pub fn enqueue(&mut self, op: DrawOp, delay: u16) -> Result<(), crate::error::Error> {
         let Some(rect) = self
             .clip
@@ -483,6 +528,9 @@ impl Render {
         self.queue.queue(DrawOp { rect, ..op }, delay)
     }
 
+    /// Drains ready buckets in the given pair order: ops destined for
+    /// Compose present the Shown plane into the framebuffer, the rest copy
+    /// plane-to-plane. Ages delays afterwards.
     pub fn flush(
         &mut self,
         order: &[(BufferId, BufferId)],
@@ -501,6 +549,8 @@ impl Render {
         self.queue.age();
     }
 
+    /// Copies a plane rect into the framebuffer, clamped to the intersection
+    /// of the plane and framebuffer extents, and marks it dirty.
     fn present(
         &self,
         source: BufferId,

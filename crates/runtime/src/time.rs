@@ -1,22 +1,38 @@
+//! Engine timekeeping: periodic actor slots, the 50 ms timer tick, a
+//! quantum-stepped frame clock, and the master frame counter with its
+//! per-frame countdowns. All deadline math is wrap-safe over `u32` millis.
+
+/// Timer tick period in milliseconds.
 pub const TIMER_PERIOD_MS: u32 = 50;
+/// Frame-clock step; each advance moves `frame_clock` forward by this much.
 pub const QUANTUM_MS: u32 = 4;
+/// Master frame period in milliseconds.
 pub const MASTER_PERIOD_MS: u32 = 16;
+/// Number of independent periodic actor slots on the clock.
 pub const ACTOR_SLOTS: usize = 5;
+/// Divisor pair fixing the quantum: 1000 / (KNOB * 18) = 4 ms.
 pub const CLOCK_RATE_KNOB: u32 = 13;
 
+/// Frames a wipe transition stays gated after being requested.
 pub const WIPE_GATE_RELOAD: u8 = 4;
+/// Frames the water animation step counter is reloaded with.
 pub const WATER_STEP_RELOAD: u8 = 10;
+/// Frames the prop phase counter is reloaded with.
 pub const PROP_PHASE_RELOAD: u8 = 4;
 
+/// Receives actor firings as clock slots expire.
 pub trait ActorSink {
     fn fire(&mut self, slot: usize);
 }
 
+/// Wrap-safe "deadline has arrived": treats distances within half the `u32`
+/// range as forward in time, so elapsed math survives counter wrap.
 #[inline]
 fn reached(deadline: u32, now: u32) -> bool {
     now.wrapping_sub(deadline) < 0x8000_0000
 }
 
+/// Wrap-safe strict less-than over the same half-range notion of time.
 #[inline]
 fn strictly_before(a: u32, b: u32) -> bool {
     let delta = b.wrapping_sub(a);
@@ -30,9 +46,15 @@ struct Actor {
     active: bool,
 }
 
+/// Driver for the actor slots and the frame clock. The first `advance` only
+/// resyncs: deadlines are re-stamped to `now` without firing. Every later
+/// advance fires each due period exactly once — missed periods are caught up
+/// in order, never skipped, and the math survives `u32` wrap.
 #[derive(Clone, Debug)]
 pub struct Clock {
     now: u32,
+    /// Advances only in whole quanta until it catches up to `now` (it may
+    /// overshoot by less than one quantum); scripts sample this.
     frame_clock: u32,
     resync: bool,
     quantum: u32,
@@ -66,6 +88,9 @@ impl Clock {
         self.quantum
     }
 
+    /// Arm a slot; a zero period deactivates it. The deadline is stamped at
+    /// `now`, so the next `advance` fires it immediately and from then on it
+    /// fires once per period.
     pub fn set_actor(&mut self, slot: usize, period_ms: u32) {
         if slot < ACTOR_SLOTS {
             self.actors[slot] = Actor {
@@ -82,6 +107,8 @@ impl Clock {
         }
     }
 
+    /// Move time to `now`, firing every due actor period and stepping
+    /// `frame_clock` in quanta until it reaches `now`.
     pub fn advance(&mut self, now: u32, sink: &mut dyn ActorSink) {
         if self.resync {
             self.now = now;
@@ -111,6 +138,8 @@ impl Clock {
     }
 }
 
+/// Standalone 50 ms tick counter used by effects that just need a coarse
+/// beat rather than a full actor slot.
 #[derive(Clone, Debug)]
 pub struct Timer {
     next_due: u32,
@@ -123,6 +152,8 @@ impl Timer {
         }
     }
 
+    /// Returns how many 50 ms ticks have elapsed since the last poll,
+    /// advancing the deadline past each of them (wrap-safe).
     pub fn poll(&mut self, now: u32) -> u32 {
         let mut count = 0;
         while reached(self.next_due, now) {
@@ -133,6 +164,9 @@ impl Timer {
     }
 }
 
+/// Per-frame master state ticked by the 16 ms actor: a free-running frame
+/// counter plus countdown latches that gate transitions and animations.
+/// Countdowns floor at zero; reload methods re-arm them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Master {
     pub frame_counter: u32,
@@ -144,6 +178,7 @@ pub struct Master {
 }
 
 impl Master {
+    /// One master tick: bump the frame counter and decrement every latch.
     pub fn fire(&mut self) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         if self.wipe_gate != 0 {
