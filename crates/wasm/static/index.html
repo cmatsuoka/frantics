@@ -15,7 +15,12 @@
          flex: 0 0 auto; min-width: 0; }
   #status, #names { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #status { opacity: 0.8; }
-  #names { opacity: 0.7; min-height: 1.2em; }
+  #names-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  #names { flex: 1 1 auto; min-width: 0; opacity: 0.7; min-height: 1.2em; }
+  #change-resources { flex: 0 0 auto; padding: 0 6px; font: inherit;
+                      font-size: 12px; background: #2c2c2c; color: #ddd;
+                      border: 1px solid #555; border-radius: 4px;
+                      cursor: pointer; }
   #setup { position: fixed; inset: 0; display: flex; align-items: center;
            justify-content: center; background: rgba(17, 17, 17, 0.94); }
   #setup[hidden] { display: none; }
@@ -50,8 +55,10 @@
 <canvas id="screen"></canvas>
 <div id="hud">
   <div id="status">loading…</div>
-  <div id="names"></div>
-  <button id="change-resources" type="button">change resources</button>
+  <div id="names-row">
+    <div id="names"></div>
+    <button id="change-resources" type="button">change resources</button>
+  </div>
 </div>
 <script type="module" src="main.js"></script>
 </body>
