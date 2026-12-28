@@ -14,6 +14,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "antics-setup"
+version = "0.1.0"
+dependencies = [
+ "antics-assets",
+]
+
+[[package]]
 name = "antics-wasm"
 version = "0.1.0"
 dependencies = [

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/assets", "crates/runtime", "crates/wasm"]
+members = ["crates/assets", "crates/runtime", "crates/wasm", "crates/setup"]
 default-members = ["crates/assets", "crates/runtime"]
 
 [profile.release]

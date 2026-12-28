@@ -1,4 +1,5 @@
 import { Presenter } from "./canvas.js";
+import { clearStoredResources, loadStoredResources, showSetup } from "./setup.js";
 
 // Layout of the u32 execution status block from antics_debug_ptr().
 const DBG = {
@@ -29,19 +30,6 @@ let lastNameText = "";
 
 function setStatus(text) {
   statusEl.textContent = text;
-}
-
-// Try each candidate path relative to the page; serving
-// `crates/wasm/static` resolves `resources/`, while serving the repo root
-// uses the `../../../resources/` fallback.
-async function loadBytes(candidates) {
-  let lastError;
-  for (const relative of candidates) {
-    const response = await fetch(new URL(relative, document.baseURI));
-    if (response.ok) return new Uint8Array(await response.arrayBuffer());
-    lastError = new Error(`${relative}: HTTP ${response.status}`);
-  }
-  throw lastError;
 }
 
 // Copy bytes into a wasm allocation and return its linear-memory address.
@@ -137,7 +125,7 @@ function stopRun() {
   cancelAnimationFrame(rafHandle);
 }
 
-async function main() {
+async function boot({ map, data }) {
   const response = await fetch("antics.wasm");
   const { instance } = await WebAssembly.instantiateStreaming(response);
   wasm = instance.exports;
@@ -146,8 +134,6 @@ async function main() {
 
   // Upload the archive as two blobs; `antics_set_archive` copies the payloads
   // into Rust-owned Vecs, so the upload buffers are freed immediately after.
-  const map = await loadBytes(["resources/RESOURCE.MAP", "../../../resources/RESOURCE.MAP"]);
-  const data = await loadBytes(["resources/RESOURCE.001", "../../../resources/RESOURCE.001"]);
   const mapPtr = upload(wasm, memory, map);
   const dataPtr = upload(wasm, memory, data);
   let code = wasm.antics_set_archive(mapPtr, map.length, dataPtr, data.length);
@@ -166,6 +152,24 @@ async function main() {
 
   updateHud();
   startRun();
+}
+
+document.getElementById("change-resources").onclick = async () => {
+  stopRun();
+  try {
+    await clearStoredResources();
+  } catch {
+  }
+  location.reload();
+};
+
+async function main() {
+  let resources = await loadStoredResources();
+  if (!resources) {
+    setStatus("resources needed");
+    resources = await new Promise((resolve) => showSetup(resolve));
+  }
+  await boot(resources);
 }
 
 main().catch((error) => setStatus(`error: ${error.message}`));
