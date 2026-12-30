@@ -46,7 +46,7 @@ const INTRO_HOLD_MS: u32 = 3_000;
 /// time. Build with `new`, load assets with `init`, then drive with `tick`.
 pub struct Runtime {
     settings: Settings,
-    tables: Tables,
+    tables: Option<Tables>,
     scheduler: Scheduler,
     ambient: Ambient,
     render: Render,
@@ -436,18 +436,19 @@ impl ActorSink for Driver<'_> {
 }
 
 impl Runtime {
-    /// Builds an idle runtime from settings, using the shipped default
-    /// content tables. No assets are loaded until `init`, which also
-    /// derives the gag registry from the pack's record list.
+    /// Builds an idle runtime from settings. The content subsystems start
+    /// from the shipped default tables as a placeholder and are rebuilt at
+    /// `init`, which applies any tables stored through `set_tables` or the
+    /// pack itself and derives the gag registry from its record list.
     pub fn new(settings: Settings) -> Result<Self, Error> {
-        let tables = Tables::with_blob(None)?;
-        let scheduler = Scheduler::new(&tables)?;
-        let ambient = Ambient::new(AmbientTables::from_tables(&tables)?);
+        let defaults = Tables::with_blob(None)?;
+        let scheduler = Scheduler::new(&defaults)?;
+        let ambient = Ambient::new(AmbientTables::from_tables(&defaults)?);
         let gag_registry = GagRegistry::empty();
         let sounds = SoundQueue::new(settings.sounds);
         Ok(Self {
             settings,
-            tables,
+            tables: None,
             scheduler,
             ambient,
             render: Render::new(
@@ -471,11 +472,25 @@ impl Runtime {
         })
     }
 
+    /// Applies a pack-supplied content-table blob before `init`: sections
+    /// the blob carries replace the shipped defaults, absent sections fall
+    /// back to them.
+    pub fn set_tables(&mut self, blob: &[u8]) -> Result<(), Error> {
+        self.tables = Some(Tables::with_blob(Some(blob))?);
+        Ok(())
+    }
+
     /// Runs the startup sequence: palette install, intro background, clock
     /// and actor registration, the sprite-table preload (the scene build's
     /// first call preloads only), and the wipe object table load.
     pub fn init(&mut self, source: &dyn AssetSource, wall: &dyn host::Clock) -> Result<(), Error> {
-        self.gag_registry = GagRegistry::from_tables_or_derive(&self.tables, source)?;
+        let tables = match &self.tables {
+            Some(tables) => tables.clone(),
+            None => Tables::with_blob(None)?,
+        };
+        self.scheduler = Scheduler::new(&tables)?;
+        self.ambient = Ambient::new(AmbientTables::from_tables(&tables)?);
+        self.gag_registry = GagRegistry::from_tables_or_derive(&tables, source)?;
         if self.scheduler.tables().recipes().iter().any(|recipe| {
             recipe.type_id != 0x00
                 && recipe.type_id != BARE_SCENE_CHANGE
@@ -1050,6 +1065,46 @@ mod tests {
     fn advance(runtime: &mut Runtime, source: &TestSource, wall: &mut FixedWall, delta: u32) {
         wall.now = wall.now.wrapping_add(delta);
         runtime.tick(source, wall).unwrap();
+    }
+
+    #[test]
+    fn set_tables_applies_injected_sections_at_init() {
+        let archive = load_archive();
+        let mut wall = FixedWall {
+            now: 1_000,
+            date: Date::new(2026, 12, 20),
+            hm: Hm::new(14, 45),
+        };
+        let source = TestSource(&archive);
+        let mut tables = Tables::shipped_default();
+        let mut movies = Vec::new();
+        movies.push(5u8);
+        for (role, name) in [
+            (0u8, "NIGHT.SCR"),
+            (1, "NIGHT.SCR"),
+            (2, "NIGHT.SCR"),
+            (3, "NIGHT.SCR"),
+            (4, "INTRO.SCR"),
+        ] {
+            movies.push(role);
+            movies.push(name.len() as u8);
+            movies.extend_from_slice(name.as_bytes());
+        }
+        tables.set_section(crate::tables::TAG_BACKGROUND_MOVIES, movies);
+        let blob = tables.encode();
+
+        let mut runtime = Runtime::new(shipped_settings()).unwrap();
+        runtime.set_tables(&blob).unwrap();
+        assert!(runtime.set_tables(b"not-a-table").is_err());
+        runtime.init(&source, &wall).unwrap();
+        runtime.intro_hold_ms = 0;
+        runtime.tick(&source, &wall).unwrap();
+        advance(&mut runtime, &source, &mut wall, 50);
+        let layout = runtime.last_layout().expect("scene laid out");
+        assert_eq!(
+            layout.backdrop,
+            crate::ambient::Backdrop::Movie(String::from("NIGHT.SCR"))
+        );
     }
 
     #[test]
@@ -1704,13 +1759,13 @@ mod tests {
         };
         let source = TestSource(&archive);
         let mut runtime = Runtime::new(shipped_settings()).unwrap();
+        let mut tables = Tables::shipped_default();
         let mut section = 1u16.to_le_bytes().to_vec();
         section.extend_from_slice(&0x0065u16.to_le_bytes());
         section.extend_from_slice(b"ACTIVITY.ADS");
         section.extend_from_slice(&[0; 1]);
-        runtime
-            .tables
-            .set_section(crate::tables::TAG_ADS_REGISTRY, section);
+        tables.set_section(crate::tables::TAG_ADS_REGISTRY, section);
+        runtime.set_tables(&tables.encode()).unwrap();
         assert_eq!(runtime.init(&source, &wall), Err(Error::InvalidTables));
     }
 

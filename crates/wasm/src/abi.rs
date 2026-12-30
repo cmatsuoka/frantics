@@ -14,6 +14,7 @@ use alloc_lib::vec::Vec;
 use antics_assets::archive::Archive;
 use antics_assets::pal::Palette;
 use antics_assets::scr::Scr;
+use antics_assets::TABLES_RECORD;
 use antics_runtime::director::Runtime;
 use antics_runtime::error::Error as RuntimeError;
 use antics_runtime::framebuffer::{CANVAS_HEIGHT, CANVAS_WIDTH};
@@ -43,6 +44,7 @@ struct PreviewState {
     date: Date,
     hm: Hm,
     waves: [Vec<u8>; WAVE_SLOTS],
+    tables: Option<Vec<u8>>,
     dirty_staging: Vec<u16>,
     debug_staging: Vec<u32>,
     names_staging: Vec<u8>,
@@ -186,11 +188,28 @@ pub extern "C" fn antics_set_archive(
         date: Date::new(2000, 1, 1),
         hm: Hm::new(12, 0),
         waves: core::array::from_fn(|_| Vec::new()),
+        tables: None,
         dirty_staging: Vec::new(),
         debug_staging: Vec::new(),
         names_staging: Vec::new(),
         settings_staging: [0; SETTINGS_SLOTS],
     });
+    0
+}
+
+/// Upload an explicit content-table blob (`ATBL` container). It takes
+/// precedence over the archive's `TABLES.ATBL` record. Returns 0 on
+/// success or a negative error code.
+#[no_mangle]
+pub extern "C" fn antics_set_tables(ptr: u32, len: u32) -> i32 {
+    let bytes = match unsafe { input_bytes(ptr, len) } {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    let Some(state) = state().as_mut() else {
+        return ERR_NOT_INIT;
+    };
+    state.tables = Some(bytes.to_vec());
     0
 }
 
@@ -271,6 +290,7 @@ pub extern "C" fn antics_init(
         date,
         hm,
         waves,
+        tables,
         ..
     } = state;
     let wall = WallClock {
@@ -282,6 +302,18 @@ pub extern "C" fn antics_init(
         archive: &*archive,
         waves: &*waves,
     };
+    let table_blob = match tables {
+        Some(bytes) if !bytes.is_empty() => Some(bytes.as_slice()),
+        _ => archive
+            .get(TABLES_RECORD)
+            .map(|record| record.payload.as_slice())
+            .filter(|payload| !payload.is_empty()),
+    };
+    if let Some(blob) = table_blob {
+        if let Err(error) = runtime.set_tables(blob) {
+            return runtime_code(error);
+        }
+    }
     match runtime.init(&source, &wall) {
         Ok(()) => 0,
         Err(error) => runtime_code(error),

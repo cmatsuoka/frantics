@@ -26,6 +26,9 @@ pub mod wave;
 
 pub use error::Error;
 
+/// Well-known record name a pack uses to ship its content-table blob.
+pub const TABLES_RECORD: &str = "TABLES.ATBL";
+
 #[cfg(test)]
 #[path = "../../../test-support/corpus.rs"]
 mod corpus;
