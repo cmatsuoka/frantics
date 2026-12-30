@@ -7,10 +7,18 @@ name = "antics-assets"
 version = "0.1.0"
 
 [[package]]
+name = "antics-default-pack"
+version = "0.1.0"
+dependencies = [
+ "antics-assets",
+]
+
+[[package]]
 name = "antics-runtime"
 version = "0.1.0"
 dependencies = [
  "antics-assets",
+ "antics-default-pack",
 ]
 
 [[package]]
@@ -25,5 +33,6 @@ name = "antics-wasm"
 version = "0.1.0"
 dependencies = [
  "antics-assets",
+ "antics-default-pack",
  "antics-runtime",
 ]

@@ -9,4 +9,6 @@ pub enum Error {
     DuplicateId,
     ChecksumMismatch,
     Allocation,
+    /// A content-table section is missing or malformed.
+    InvalidTables,
 }

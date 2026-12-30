@@ -9,3 +9,4 @@ crate-type = ["cdylib"]
 [dependencies]
 antics-assets = { path = "../assets" }
 antics-runtime = { path = "../runtime" }
+antics-default-pack = { path = "../default-pack" }

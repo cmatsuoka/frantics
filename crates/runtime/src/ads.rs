@@ -11,7 +11,7 @@ use antics_assets::ads::{Ads, AdsItem};
 use crate::error::Error;
 use crate::host::AssetSource;
 use crate::rng::Rng;
-use crate::tables::{Tables, TAG_ADS_REGISTRY};
+use antics_assets::tables::{parse_gag_registry, Tables, TAG_ADS_REGISTRY};
 use crate::ttm::{NodeTick, ObjectRegistry, TtmHost, TtmNode, TtmObject, TtmState};
 
 /// Maximum number of gag packs resident at once.
@@ -1135,25 +1135,14 @@ impl GagRegistry {
     /// NUL-padded name).
     pub fn from_tables(tables: &Tables) -> Result<Self, Error> {
         let data = tables.section(TAG_ADS_REGISTRY).ok_or(Error::InvalidTables)?;
-        if data.len() < 2 {
-            return Err(Error::InvalidTables);
-        }
-        let count = u16::from_le_bytes([data[0], data[1]]) as usize;
-        if data.len() != 2 + count * 15 {
-            return Err(Error::InvalidTables);
-        }
-        let mut entries = Vec::with_capacity(count);
-        for index in 0..count {
-            let base = 2 + index * 15;
-            let id = u16::from_le_bytes([data[base], data[base + 1]]);
-            let raw_name = &data[base + 2..base + 15];
-            let end = raw_name.iter().position(|&byte| byte == 0).unwrap_or(13);
-            entries.push(GagTypeEntry {
-                id,
-                name: raw_name[..end].to_vec(),
+        let entries = parse_gag_registry(data)?
+            .into_iter()
+            .map(|row| GagTypeEntry {
+                id: row.id,
+                name: row.name,
                 handle: None,
-            });
-        }
+            })
+            .collect();
         Ok(Self {
             entries,
             active_type: None,
@@ -1497,7 +1486,7 @@ mod tests {
     fn injected_registry_section_overrides_the_derived_one() {
         let archive = corpus_archive();
         let source = ArchiveSource(&archive);
-        let mut tables = Tables::with_blob(None).unwrap();
+        let mut tables = antics_default_pack::tables();
         let mut section = 1u16.to_le_bytes().to_vec();
         section.extend_from_slice(&200u16.to_le_bytes());
         section.extend_from_slice(b"CUSTOM.ADS");
@@ -1509,7 +1498,7 @@ mod tests {
         assert_eq!(registry.entries()[0].name, b"CUSTOM.ADS");
 
         let derived =
-            GagRegistry::from_tables_or_derive(&Tables::with_blob(None).unwrap(), &source)
+            GagRegistry::from_tables_or_derive(&antics_default_pack::tables(), &source)
                 .unwrap();
         assert_eq!(derived.entries().len(), 10);
         assert_eq!(derived.entries()[0].id, 1);

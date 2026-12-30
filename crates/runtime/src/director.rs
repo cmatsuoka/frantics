@@ -10,8 +10,7 @@ use antics_assets::bmp::{BitmapSet, Frame};
 
 use crate::ads::GagRegistry;
 use crate::ambient::{
-    blit_raw, enqueue_copy, enqueue_present, Ambient, AmbientTables, SceneBuildOutcome,
-    SceneLayout, SceneModes,
+    blit_raw, enqueue_copy, enqueue_present, Ambient, SceneBuildOutcome, SceneLayout, SceneModes,
 };
 use crate::dirty::Rect;
 use crate::error::Error;
@@ -21,12 +20,12 @@ use crate::palette;
 use crate::render::{self, BlitFlags, BufferId, DrawOp, Render, MODE_PRESENT};
 use crate::resource;
 use crate::scene;
-use crate::schedule::{Recipe, Scheduler, WipeEntry, MASK_ALL};
+use crate::schedule::{Scheduler, MASK_ALL};
 use crate::settings::Settings;
 use crate::sound::SoundQueue;
-use crate::tables::Tables;
 use crate::time::{self, ActorSink, Master, MASTER_PERIOD_MS, TIMER_PERIOD_MS};
 use crate::ttm::{Layer, TtmHost};
+use antics_assets::tables::{AmbientTables, Recipe, Tables, WipeEntry};
 
 /// Actor slot driven by the 16 ms master clock.
 const MASTER_SLOT: usize = 0;
@@ -437,13 +436,12 @@ impl ActorSink for Driver<'_> {
 
 impl Runtime {
     /// Builds an idle runtime from settings. The content subsystems start
-    /// from the shipped default tables as a placeholder and are rebuilt at
-    /// `init`, which applies any tables stored through `set_tables` or the
-    /// pack itself and derives the gag registry from its record list.
+    /// empty and are rebuilt at `init` from the tables injected through
+    /// `set_tables`, which also derives the gag registry from the pack's
+    /// record list.
     pub fn new(settings: Settings) -> Result<Self, Error> {
-        let defaults = Tables::with_blob(None)?;
-        let scheduler = Scheduler::new(&defaults)?;
-        let ambient = Ambient::new(AmbientTables::from_tables(&defaults)?);
+        let scheduler = Scheduler::empty();
+        let ambient = Ambient::empty();
         let gag_registry = GagRegistry::empty();
         let sounds = SoundQueue::new(settings.sounds);
         Ok(Self {
@@ -472,12 +470,10 @@ impl Runtime {
         })
     }
 
-    /// Applies a pack-supplied content-table blob before `init`: sections
-    /// the blob carries replace the shipped defaults, absent sections fall
-    /// back to them.
-    pub fn set_tables(&mut self, blob: &[u8]) -> Result<(), Error> {
-        self.tables = Some(Tables::with_blob(Some(blob))?);
-        Ok(())
+    /// Applies pack-resolved content tables before `init`; the shell parses
+    /// and merges the pack blob and hands over the result.
+    pub fn set_tables(&mut self, tables: Tables) {
+        self.tables = Some(tables);
     }
 
     /// Runs the startup sequence: palette install, intro background, clock
@@ -486,7 +482,7 @@ impl Runtime {
     pub fn init(&mut self, source: &dyn AssetSource, wall: &dyn host::Clock) -> Result<(), Error> {
         let tables = match &self.tables {
             Some(tables) => tables.clone(),
-            None => Tables::with_blob(None)?,
+            None => return Err(Error::InvalidTables),
         };
         self.scheduler = Scheduler::new(&tables)?;
         self.ambient = Ambient::new(AmbientTables::from_tables(&tables)?);
@@ -1053,6 +1049,7 @@ mod tests {
             hm,
         };
         let mut runtime = Runtime::new(shipped_settings()).unwrap();
+        runtime.set_tables(antics_default_pack::tables());
         runtime.init(&TestSource(&archive), &wall).unwrap();
         runtime.intro_hold_ms = 0;
         // The first advance resyncs the actor clock without firing.
@@ -1076,7 +1073,7 @@ mod tests {
             hm: Hm::new(14, 45),
         };
         let source = TestSource(&archive);
-        let mut tables = Tables::shipped_default();
+        let mut tables = antics_default_pack::tables();
         let mut movies = Vec::new();
         movies.push(5u8);
         for (role, name) in [
@@ -1090,12 +1087,10 @@ mod tests {
             movies.push(name.len() as u8);
             movies.extend_from_slice(name.as_bytes());
         }
-        tables.set_section(crate::tables::TAG_BACKGROUND_MOVIES, movies);
-        let blob = tables.encode();
+        tables.set_section(antics_assets::tables::TAG_BACKGROUND_MOVIES, movies);
 
         let mut runtime = Runtime::new(shipped_settings()).unwrap();
-        runtime.set_tables(&blob).unwrap();
-        assert!(runtime.set_tables(b"not-a-table").is_err());
+        runtime.set_tables(tables);
         runtime.init(&source, &wall).unwrap();
         runtime.intro_hold_ms = 0;
         runtime.tick(&source, &wall).unwrap();
@@ -1759,13 +1754,13 @@ mod tests {
         };
         let source = TestSource(&archive);
         let mut runtime = Runtime::new(shipped_settings()).unwrap();
-        let mut tables = Tables::shipped_default();
+        let mut tables = antics_default_pack::tables();
         let mut section = 1u16.to_le_bytes().to_vec();
         section.extend_from_slice(&0x0065u16.to_le_bytes());
         section.extend_from_slice(b"ACTIVITY.ADS");
         section.extend_from_slice(&[0; 1]);
-        tables.set_section(crate::tables::TAG_ADS_REGISTRY, section);
-        runtime.set_tables(&tables.encode()).unwrap();
+        tables.set_section(antics_assets::tables::TAG_ADS_REGISTRY, section);
+        runtime.set_tables(tables);
         assert_eq!(runtime.init(&source, &wall), Err(Error::InvalidTables));
     }
 
@@ -1803,6 +1798,7 @@ mod tests {
             ..shipped_settings()
         };
         let mut runtime = Runtime::new(settings).unwrap();
+        runtime.set_tables(antics_default_pack::tables());
         runtime.init(&source, &wall).unwrap();
         assert!(runtime.sounds().is_loaded(1));
         assert!(!runtime.sounds().is_loaded(2));
@@ -1842,6 +1838,7 @@ mod tests {
         };
         let source = TestSource(&archive);
         let mut runtime = Runtime::new(shipped_settings()).unwrap();
+        runtime.set_tables(antics_default_pack::tables());
         runtime.init(&source, &wall).unwrap();
 
         let rect_a = Rect::new(120, 120, 8, 8);

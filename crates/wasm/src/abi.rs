@@ -302,18 +302,23 @@ pub extern "C" fn antics_init(
         archive: &*archive,
         waves: &*waves,
     };
-    let table_blob = match tables {
+    // The shell always supplies the pack's tables: an explicit upload wins,
+    // else the archive's `TABLES.ATBL` record, merged over the default pack.
+    let mut resolved = antics_default_pack::tables();
+    let overlay = match tables {
         Some(bytes) if !bytes.is_empty() => Some(bytes.as_slice()),
         _ => archive
             .get(TABLES_RECORD)
             .map(|record| record.payload.as_slice())
             .filter(|payload| !payload.is_empty()),
     };
-    if let Some(blob) = table_blob {
-        if let Err(error) = runtime.set_tables(blob) {
-            return runtime_code(error);
+    if let Some(blob) = overlay {
+        match antics_assets::tables::Tables::parse(blob) {
+            Ok(parsed) => resolved.merge(&parsed),
+            Err(error) => return runtime_code(RuntimeError::from(error)),
         }
     }
+    runtime.set_tables(resolved);
     match runtime.init(&source, &wall) {
         Ok(()) => 0,
         Err(error) => runtime_code(error),

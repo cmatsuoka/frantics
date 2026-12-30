@@ -5,3 +5,6 @@ edition = "2021"
 
 [dependencies]
 antics-assets = { path = "../assets" }
+
+[dev-dependencies]
+antics-default-pack = { path = "../default-pack" }

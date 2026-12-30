@@ -28,6 +28,9 @@ pub enum Error {
 
 impl From<AssetError> for Error {
     fn from(error: AssetError) -> Self {
-        Self::Asset(error)
+        match error {
+            AssetError::InvalidTables => Self::InvalidTables,
+            other => Self::Asset(other),
+        }
     }
 }

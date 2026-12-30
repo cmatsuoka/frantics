@@ -21,7 +21,7 @@ size: opt
 	@wc -c $(OPT_WASM) $(SETUP_WASM) $(STATIC)/index.html $(STATIC)/main.js $(STATIC)/canvas.js $(STATIC)/audio.js
 
 test:
-	cargo test -p antics-assets -p antics-runtime -p antics-setup
+	cargo test -p antics-assets -p antics-runtime -p antics-default-pack -p antics-setup
 
 smoke: opt
 	@test -d ../castaway/local/resources/wave || python3 ../castaway/tools/extract_waves.py

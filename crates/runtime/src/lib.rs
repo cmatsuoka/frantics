@@ -25,7 +25,6 @@ pub mod schedule;
 pub mod settings;
 pub mod sound;
 pub mod stage;
-pub mod tables;
 pub mod time;
 pub mod ttm;
 

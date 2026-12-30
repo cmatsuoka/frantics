@@ -3,7 +3,6 @@
 //! props, foam, and holiday overlays.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use antics_assets::bmp::{BitmapSet, Frame};
 
@@ -16,8 +15,8 @@ use crate::render::{
 };
 use crate::rng::Rng;
 use crate::settings::Settings;
-use crate::tables::{Tables, TAG_BACKGROUND_MOVIES, TAG_HOLIDAY_RECTS, TAG_WAVE_FRAME_TRACKS};
 use crate::time::Master;
+use antics_assets::tables::AmbientTables;
 
 /// Names of the bitmap sets the ambient passes draw from.
 pub const SHARED_BITMAP_NAME: &str = "BACKGRND.BMP";
@@ -31,278 +30,6 @@ pub const WAVE_BUDGETS: [u8; 4] = [30, 4, 2, 1];
 pub const DRIFTER_BUDGETS: [u8; 3] = [8, 4, 2];
 /// Ambient activity required before an empty wave slot may respawn.
 pub const WAVE_ACTIVITY_THRESHOLD: u16 = 100;
-
-/// Backdrop movie names by role: three day variants, night, and intro.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BackgroundMovies {
-    pub day: [String; 3],
-    pub night: String,
-    pub intro: String,
-}
-
-/// Shipped backdrop movie names: three random day variants, the night
-/// backdrop, and the startup intro.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct BackgroundMovieNames {
-    pub day: [&'static str; 3],
-    pub night: &'static str,
-    pub intro: &'static str,
-}
-
-/// Shipped default backdrop movie names.
-pub const DEFAULT_BACKGROUND_MOVIES: BackgroundMovieNames = BackgroundMovieNames {
-    day: ["OCEAN00.SCR", "OCEAN01.SCR", "OCEAN02.SCR"],
-    night: "NIGHT.SCR",
-    intro: "INTRO.SCR",
-};
-
-// Role bytes naming each movie slot in the background-movies section.
-const ROLE_DAY_0: u8 = 0;
-const ROLE_DAY_1: u8 = 1;
-const ROLE_DAY_2: u8 = 2;
-const ROLE_NIGHT: u8 = 3;
-const ROLE_INTRO: u8 = 4;
-const ROLE_COUNT: usize = 5;
-
-/// Encodes the section: a count, then (role, length, name) entries in role
-/// order.
-pub(crate) fn encode_background_movies(movies: &BackgroundMovieNames) -> Vec<u8> {
-    let entries = [
-        (ROLE_DAY_0, movies.day[0]),
-        (ROLE_DAY_1, movies.day[1]),
-        (ROLE_DAY_2, movies.day[2]),
-        (ROLE_NIGHT, movies.night),
-        (ROLE_INTRO, movies.intro),
-    ];
-    let mut out = Vec::with_capacity(1 + entries.len() * 16);
-    out.push(entries.len() as u8);
-    for (role, name) in entries {
-        let bytes = name.as_bytes();
-        out.push(role);
-        out.push(bytes.len() as u8);
-        out.extend_from_slice(bytes);
-    }
-    out
-}
-
-/// Where a holiday overlay attaches: a sprite index plus an anchor rect
-/// relative to the scene origin.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct HolidayAnchor {
-    pub sprite: u16,
-    pub dx: i32,
-    pub dy: i32,
-    pub w: i32,
-    pub h: i32,
-}
-
-/// Holiday anchors for ids 1..=4.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HolidayAnchors {
-    pub entries: [HolidayAnchor; 4],
-}
-
-impl HolidayAnchors {
-    pub fn for_id(&self, holiday_id: u8) -> Option<&HolidayAnchor> {
-        if (1..=4).contains(&holiday_id) {
-            self.entries.get((holiday_id - 1) as usize)
-        } else {
-            None
-        }
-    }
-}
-
-/// Shipped default holiday anchors for ids 1..=4, in id order.
-pub const DEFAULT_HOLIDAY_ANCHORS: [HolidayAnchor; 4] = [
-    HolidayAnchor { sprite: 0x0000, dx: 0x019b, dy: 0x012a, w: 40, h: 34 },
-    HolidayAnchor { sprite: 0x0002, dx: 0x0195, dy: 0x010b, w: 56, h: 65 },
-    HolidayAnchor { sprite: 0x0003, dx: 0x016a, dy: 0x009b, w: 152, h: 47 },
-    HolidayAnchor { sprite: 0x0001, dx: 0x014e, dy: 0x011e, w: 128, h: 48 },
-];
-
-/// Encodes the section as four 5-word records (sprite, dx, dy, w, h).
-pub(crate) fn encode_holiday_anchors(anchors: &[HolidayAnchor; 4]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(anchors.len() * 10);
-    for anchor in anchors {
-        out.extend_from_slice(&anchor.sprite.to_le_bytes());
-        for value in [anchor.dx, anchor.dy, anchor.w, anchor.h] {
-            let word = value.clamp(0, u16::MAX as i32) as u16;
-            out.extend_from_slice(&word.to_le_bytes());
-        }
-    }
-    out
-}
-
-/// Frame tracks per wave kind: each row lists the shared-frame indexes
-/// a wave cycles through; the last entry (-1) ends the track. Rows are
-/// stored in reverse kind order (row 0 is kind 3).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WaveFrameTracks {
-    pub rows: [[i8; 8]; 3],
-}
-
-impl WaveFrameTracks {
-    /// Track for a wave kind (1..=3), if any.
-    pub fn for_type(&self, kind: u8) -> Option<&[i8; 8]> {
-        let index = match kind {
-            1 => 2,
-            2 => 1,
-            3 => 0,
-            _ => return None,
-        };
-        self.rows.get(index)
-    }
-}
-
-/// Shipped default wave frame tracks: rows in reverse kind order (row 0 is
-/// kind 3), each ending in the -1 retire marker.
-pub const DEFAULT_WAVE_TRACKS: WaveFrameTracks = WaveFrameTracks {
-    rows: [
-        [26, 27, 28, 29, 28, 27, 26, -1],
-        [22, 23, 24, 25, 24, 23, 22, -1],
-        [18, 19, 20, 21, 20, 19, 18, -1],
-    ],
-};
-
-/// Encodes the tracks as three rows of eight signed bytes.
-pub(crate) fn encode_wave_tracks(tracks: &WaveFrameTracks) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24);
-    for row in &tracks.rows {
-        for &frame in row {
-            out.push(frame as u8);
-        }
-    }
-    out
-}
-
-/// Ambient content tables decoded from the resource pack.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AmbientTables {
-    pub background: BackgroundMovies,
-    pub holiday: HolidayAnchors,
-    pub wave_tracks: WaveFrameTracks,
-}
-
-fn read_u16(data: &[u8], offset: usize) -> Option<u16> {
-    let lo = *data.get(offset)?;
-    let hi = *data.get(offset + 1)?;
-    Some(u16::from_le_bytes([lo, hi]))
-}
-
-fn parse_background_movies(section: &[u8]) -> Result<BackgroundMovies, Error> {
-    let count = *section.first().ok_or(Error::InvalidTables)? as usize;
-    let mut cursor = 1usize;
-    let mut day: [Option<String>; 3] = [None, None, None];
-    let mut night: Option<String> = None;
-    let mut intro: Option<String> = None;
-    let mut seen = [false; ROLE_COUNT];
-    for _ in 0..count {
-        let role = *section.get(cursor).ok_or(Error::InvalidTables)?;
-        let len = *section.get(cursor + 1).ok_or(Error::InvalidTables)? as usize;
-        if len == 0 || role as usize >= seen.len() || seen[role as usize] {
-            return Err(Error::InvalidTables);
-        }
-        let start = cursor.checked_add(2).ok_or(Error::InvalidTables)?;
-        let end = start.checked_add(len).ok_or(Error::InvalidTables)?;
-        let bytes = section.get(start..end).ok_or(Error::InvalidTables)?;
-        if core::str::from_utf8(bytes).is_err() {
-            return Err(Error::InvalidTables);
-        }
-        let name = String::from(core::str::from_utf8(bytes).map_err(|_| Error::InvalidTables)?);
-        seen[role as usize] = true;
-        match role {
-            ROLE_DAY_0 => day[0] = Some(name),
-            ROLE_DAY_1 => day[1] = Some(name),
-            ROLE_DAY_2 => day[2] = Some(name),
-            ROLE_NIGHT => night = Some(name),
-            ROLE_INTRO => intro = Some(name),
-            _ => return Err(Error::InvalidTables),
-        }
-        cursor = end;
-    }
-    if cursor != section.len() || !seen.iter().all(|&present| present) {
-        return Err(Error::InvalidTables);
-    }
-    let day = [
-        day[0].take().ok_or(Error::InvalidTables)?,
-        day[1].take().ok_or(Error::InvalidTables)?,
-        day[2].take().ok_or(Error::InvalidTables)?,
-    ];
-    Ok(BackgroundMovies {
-        day,
-        night: night.ok_or(Error::InvalidTables)?,
-        intro: intro.ok_or(Error::InvalidTables)?,
-    })
-}
-
-fn parse_holiday_anchors(section: &[u8]) -> Result<HolidayAnchors, Error> {
-    if section.len() != 4 * 10 {
-        return Err(Error::InvalidTables);
-    }
-    let mut entries = [HolidayAnchor::default(); 4];
-    for (index, chunk) in section.chunks_exact(10).enumerate() {
-        let sprite = read_u16(chunk, 0).ok_or(Error::InvalidTables)?;
-        let dx = read_u16(chunk, 2).ok_or(Error::InvalidTables)? as i32;
-        let dy = read_u16(chunk, 4).ok_or(Error::InvalidTables)? as i32;
-        let w = read_u16(chunk, 6).ok_or(Error::InvalidTables)? as i32;
-        let h = read_u16(chunk, 8).ok_or(Error::InvalidTables)? as i32;
-        if w <= 0 || h <= 0 {
-            return Err(Error::InvalidTables);
-        }
-        entries[index] = HolidayAnchor {
-            sprite,
-            dx,
-            dy,
-            w,
-            h,
-        };
-    }
-    Ok(HolidayAnchors { entries })
-}
-
-fn parse_wave_tracks(section: &[u8]) -> Result<WaveFrameTracks, Error> {
-    if section.len() != 3 * 8 {
-        return Err(Error::InvalidTables);
-    }
-    let mut rows = [[0i8; 8]; 3];
-    for (row_index, chunk) in section.chunks_exact(8).enumerate() {
-        for (index, &byte) in chunk.iter().enumerate() {
-            rows[row_index][index] = byte as i8;
-        }
-        let row = &rows[row_index];
-        if row[7] != -1 || row[..7].iter().any(|&value| value < 0) {
-            return Err(Error::InvalidTables);
-        }
-    }
-    Ok(WaveFrameTracks { rows })
-}
-
-impl AmbientTables {
-    /// Decodes the background-movie, holiday-anchor, and wave-track
-    /// sections; a missing or malformed section is an error.
-    pub fn from_tables(tables: &Tables) -> Result<Self, Error> {
-        let background = parse_background_movies(
-            tables
-                .section(TAG_BACKGROUND_MOVIES)
-                .ok_or(Error::InvalidTables)?,
-        )?;
-        let holiday = parse_holiday_anchors(
-            tables
-                .section(TAG_HOLIDAY_RECTS)
-                .ok_or(Error::InvalidTables)?,
-        )?;
-        let wave_tracks = parse_wave_tracks(
-            tables
-                .section(TAG_WAVE_FRAME_TRACKS)
-                .ok_or(Error::InvalidTables)?,
-        )?;
-        Ok(Self {
-            background,
-            holiday,
-            wave_tracks,
-        })
-    }
-}
 
 /// Scene mode picked by gags or the director; `Indoor` skips all ambient
 /// animation and draws a solid backdrop.
@@ -795,6 +522,12 @@ fn select_drifter_kind(roll: u8, budgets: &mut [u8; 3]) -> Option<usize> {
 }
 
 impl Ambient {
+    /// An idle ambient engine with no content; `init` replaces it once the
+    /// pack's tables are available.
+    pub fn empty() -> Self {
+        Self::new(AmbientTables::default())
+    }
+
     pub fn new(tables: AmbientTables) -> Self {
         Self {
             tables,
@@ -2233,6 +1966,10 @@ mod tests {
     use alloc::vec::Vec;
     use antics_assets::archive::Archive;
     use antics_assets::scr::Scr;
+    use antics_assets::tables::{
+        AmbientTables, HolidayAnchor, TAG_BACKGROUND_MOVIES, TAG_HOLIDAY_RECTS,
+        TAG_WAVE_FRAME_TRACKS,
+    };
 
     struct ArchiveSource<'a>(&'a Archive);
 
@@ -2284,7 +2021,7 @@ mod tests {
     }
 
     fn shipped_tables() -> AmbientTables {
-        AmbientTables::from_tables(&Tables::shipped_default()).unwrap()
+        AmbientTables::from_tables(&antics_default_pack::tables()).unwrap()
     }
 
     fn ambient_with_archive(archive: &Archive, holiday: bool) -> Ambient {
@@ -2428,48 +2165,48 @@ mod tests {
 
     #[test]
     fn rejects_malformed_ambient_table_sections() {
-        let base = Tables::shipped_default();
+        let base = antics_default_pack::tables();
 
         let mut tables = base.clone();
         tables.set_section(TAG_BACKGROUND_MOVIES, vec![]);
         assert_eq!(
             AmbientTables::from_tables(&tables),
-            Err(Error::InvalidTables)
+            Err(antics_assets::Error::InvalidTables)
         );
 
         let mut tables = base.clone();
         tables.set_section(TAG_BACKGROUND_MOVIES, vec![1, 0, 0]);
         assert_eq!(
             AmbientTables::from_tables(&tables),
-            Err(Error::InvalidTables)
+            Err(antics_assets::Error::InvalidTables)
         );
 
         let mut tables = base.clone();
         tables.set_section(TAG_BACKGROUND_MOVIES, vec![1, 5, 1, b'A']);
         assert_eq!(
             AmbientTables::from_tables(&tables),
-            Err(Error::InvalidTables)
+            Err(antics_assets::Error::InvalidTables)
         );
 
         let mut tables = base.clone();
         tables.set_section(TAG_BACKGROUND_MOVIES, vec![2, 0, 1, b'A', 0, 1, b'B']);
         assert_eq!(
             AmbientTables::from_tables(&tables),
-            Err(Error::InvalidTables)
+            Err(antics_assets::Error::InvalidTables)
         );
 
         let mut tables = base.clone();
         tables.set_section(TAG_BACKGROUND_MOVIES, vec![1, 0, 1, 0xFF]);
         assert_eq!(
             AmbientTables::from_tables(&tables),
-            Err(Error::InvalidTables)
+            Err(antics_assets::Error::InvalidTables)
         );
 
         let mut tables = base.clone();
         tables.set_section(TAG_HOLIDAY_RECTS, vec![0; 39]);
         assert_eq!(
             AmbientTables::from_tables(&tables),
-            Err(Error::InvalidTables)
+            Err(antics_assets::Error::InvalidTables)
         );
 
         let mut tables = base.clone();
@@ -2479,14 +2216,14 @@ mod tests {
         tables.set_section(TAG_HOLIDAY_RECTS, zero_dim);
         assert_eq!(
             AmbientTables::from_tables(&tables),
-            Err(Error::InvalidTables)
+            Err(antics_assets::Error::InvalidTables)
         );
 
         let mut tables = base.clone();
         tables.set_section(TAG_WAVE_FRAME_TRACKS, vec![0; 23]);
         assert_eq!(
             AmbientTables::from_tables(&tables),
-            Err(Error::InvalidTables)
+            Err(antics_assets::Error::InvalidTables)
         );
 
         let mut tables = base.clone();
@@ -2495,7 +2232,7 @@ mod tests {
         tables.set_section(TAG_WAVE_FRAME_TRACKS, bad_terminator);
         assert_eq!(
             AmbientTables::from_tables(&tables),
-            Err(Error::InvalidTables)
+            Err(antics_assets::Error::InvalidTables)
         );
 
         let mut tables = base;
@@ -2504,7 +2241,7 @@ mod tests {
         tables.set_section(TAG_WAVE_FRAME_TRACKS, early_negative);
         assert_eq!(
             AmbientTables::from_tables(&tables),
-            Err(Error::InvalidTables)
+            Err(antics_assets::Error::InvalidTables)
         );
     }
 
@@ -3117,7 +2854,7 @@ mod tests {
     fn custom_table_names_drive_the_generic_scene_build() {
         let archive = archive();
         let source = ArchiveSource(&archive);
-        let mut blob_tables = Tables::shipped_default();
+        let mut blob_tables = antics_default_pack::tables();
         let mut movies = Vec::new();
         movies.push(5u8);
         for (role, name) in [

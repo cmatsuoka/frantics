@@ -20,6 +20,7 @@ pub mod pal;
 pub mod scr;
 pub mod store;
 pub mod stream;
+pub mod tables;
 pub mod ttm;
 pub mod vin;
 pub mod wave;
