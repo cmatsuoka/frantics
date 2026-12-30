@@ -149,6 +149,14 @@ mod tests {
         fn load(&self, name: &str) -> Option<&[u8]> {
             self.0.get(name).map(|record| record.payload.as_slice())
         }
+
+        fn list(&self) -> Vec<String> {
+            self.0
+                .records
+                .iter()
+                .map(|record| record.name.clone())
+                .collect()
+        }
     }
 
     fn archive() -> Archive {

@@ -2,6 +2,7 @@
 //! sequences against TTM sprite instances, and exposes a registry mapping
 //! gag type ids to loadable assets.
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -1058,8 +1059,8 @@ pub struct GagTypeEntry {
     pub handle: Option<u16>,
 }
 
-/// Maps gag type ids from the content-table registry to lazily loaded gag
-/// packs; switching types disposes the previously active pack.
+/// Maps gag type ids to lazily loaded gag packs; switching types disposes
+/// the previously active pack.
 pub struct GagRegistry {
     entries: Vec<GagTypeEntry>,
     active_type: Option<u16>,
@@ -1067,6 +1068,69 @@ pub struct GagRegistry {
 }
 
 impl GagRegistry {
+    /// A registry with no entries; `init` replaces it with the derived or
+    /// table-backed one once the pack's record list is available.
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            active_type: None,
+            engine: AdsEngine::new(),
+        }
+    }
+
+    /// Loads the registry from the injected section when the pack provides
+    /// one and derives it from the pack's record list otherwise.
+    pub fn from_tables_or_derive(
+        tables: &Tables,
+        source: &dyn AssetSource,
+    ) -> Result<Self, Error> {
+        if tables.section(TAG_ADS_REGISTRY).is_some() {
+            Self::from_tables(tables)
+        } else {
+            Self::derive(source)
+        }
+    }
+
+    /// Builds the registry from the pack's record list: gag ids are the
+    /// 1-based alphabetical rank of each `.ADS` record name (0 means no
+    /// gag; 0xFF stays the reserved bare-scene-change id), so ids depend
+    /// only on the sorted name set, never on archive layout or insertion
+    /// order. Ranks that would reach the reserved id are rejected.
+    pub fn derive(source: &dyn AssetSource) -> Result<Self, Error> {
+        let mut names: Vec<String> = source
+            .list()
+            .into_iter()
+            .filter(|name| {
+                let bytes = name.as_bytes();
+                bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".ADS")
+            })
+            .collect();
+        names.sort_by(|a, b| {
+            a.as_bytes()
+                .iter()
+                .map(u8::to_ascii_uppercase)
+                .cmp(b.as_bytes().iter().map(u8::to_ascii_uppercase))
+        });
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        if names.len() > 0xFE {
+            return Err(Error::InvalidInput);
+        }
+        let entries = names
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| GagTypeEntry {
+                id: index as u16 + 1,
+                name: name.into_bytes(),
+                handle: None,
+            })
+            .collect();
+        Ok(Self {
+            entries,
+            active_type: None,
+            engine: AdsEngine::new(),
+        })
+    }
+
     /// Decodes the registry section: a count, then 15-byte entries (id +
     /// NUL-padded name).
     pub fn from_tables(tables: &Tables) -> Result<Self, Error> {
@@ -1172,6 +1236,13 @@ mod tests {
     impl AssetSource for ArchiveSource<'_> {
         fn load(&self, name: &str) -> Option<&[u8]> {
             self.0.get(name).map(|record| record.payload.as_slice())
+        }
+        fn list(&self) -> Vec<String> {
+            self.0
+                .records
+                .iter()
+                .map(|record| record.name.clone())
+                .collect()
         }
     }
 
@@ -1405,27 +1476,53 @@ mod tests {
     }
 
     #[test]
-    fn registry_parses_shipped_gag_table_and_lazy_loads() {
-        let tables = Tables::with_blob(None).unwrap();
-        let mut registry = GagRegistry::from_tables(&tables).unwrap();
-        assert!(registry.entries().iter().any(|entry| entry.id == 0x68));
+    fn derived_registry_maps_ranked_ids_and_lazy_loads() {
         let archive = corpus_archive();
         let source = ArchiveSource(&archive);
-        let handle = registry.resolve(0x68, &source).expect("FISHING.ADS loads");
+        let mut registry = GagRegistry::derive(&source).unwrap();
+        assert_eq!(registry.entries().len(), 10);
+        assert!(registry
+            .entries()
+            .iter()
+            .any(|entry| entry.id == 3 && entry.name.as_slice() == b"FISHING.ADS"));
+        let handle = registry.resolve(3, &source).expect("FISHING.ADS loads");
         assert!(registry.engine_mut().select(handle));
         assert_eq!(registry.engine().sprites().len(), 63);
         // Type switch disposes the previous payload before loading the next.
-        let _ = registry.resolve(0x6D, &source).expect("SUZY.ADS loads");
+        let _ = registry.resolve(8, &source).expect("SUZY.ADS loads");
         assert_eq!(registry.active_handle(), Some(1));
+    }
+
+    #[test]
+    fn injected_registry_section_overrides_the_derived_one() {
+        let archive = corpus_archive();
+        let source = ArchiveSource(&archive);
+        let mut tables = Tables::with_blob(None).unwrap();
+        let mut section = 1u16.to_le_bytes().to_vec();
+        section.extend_from_slice(&200u16.to_le_bytes());
+        section.extend_from_slice(b"CUSTOM.ADS");
+        section.extend_from_slice(&[0; 3]);
+        tables.set_section(TAG_ADS_REGISTRY, section);
+        let registry = GagRegistry::from_tables_or_derive(&tables, &source).unwrap();
+        assert_eq!(registry.entries().len(), 1);
+        assert_eq!(registry.entries()[0].id, 200);
+        assert_eq!(registry.entries()[0].name, b"CUSTOM.ADS");
+
+        let derived =
+            GagRegistry::from_tables_or_derive(&Tables::with_blob(None).unwrap(), &source)
+                .unwrap();
+        assert_eq!(derived.entries().len(), 10);
+        assert_eq!(derived.entries()[0].id, 1);
+        assert_eq!(derived.entries()[0].name, b"ACTIVITY.ADS");
+        assert_eq!(derived.entries()[2].name, b"FISHING.ADS");
     }
 
     #[test]
     fn real_fishing_scripts_arm_run_and_retire() {
         let archive = corpus_archive();
         let source = ArchiveSource(&archive);
-        let tables = Tables::with_blob(None).unwrap();
-        let mut registry = GagRegistry::from_tables(&tables).unwrap();
-        let handle = registry.resolve(0x68, &source).unwrap();
+        let mut registry = GagRegistry::derive(&source).unwrap();
+        let handle = registry.resolve(3, &source).unwrap();
         let engine = registry.engine_mut();
         assert!(engine.select(handle));
         assert!(engine.arm(1));

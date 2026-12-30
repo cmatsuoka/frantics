@@ -9,6 +9,7 @@
 use core::cell::UnsafeCell;
 use core::slice;
 
+use alloc_lib::string::String;
 use alloc_lib::vec::Vec;
 use antics_assets::archive::Archive;
 use antics_assets::pal::Palette;
@@ -60,6 +61,14 @@ impl AssetSource for PreviewSource<'_> {
         self.archive
             .get(name)
             .map(|record| record.payload.as_slice())
+    }
+
+    fn list(&self) -> Vec<String> {
+        self.archive
+            .records
+            .iter()
+            .map(|record| record.name.clone())
+            .collect()
     }
 
     fn wave(&self, id: u8) -> Option<&[u8]> {

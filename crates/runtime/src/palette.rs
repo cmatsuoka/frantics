@@ -2,6 +2,8 @@
 //! small cache of animated palettes addressed by handle. Scripts load and
 //! activate cached palettes; the framebuffer always reads the working copy.
 
+use alloc::vec::Vec;
+
 pub type Rgb = [u8; 3];
 pub type Palette = [Rgb; PALETTE_ENTRIES];
 
@@ -30,6 +32,28 @@ pub const DEFAULT_PALETTE: Palette = [
     [255, 255, 0],
     [255, 255, 255],
 ];
+
+/// Shipped default gray ramp: 64 shade bytes from 0x00 up to 0xff.
+pub const DEFAULT_GRAY_RAMP: [u8; 64] = [
+    0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c,
+    0x40, 0x44, 0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60, 0x64, 0x68, 0x6c, 0x70, 0x74, 0x78, 0x7c,
+    0x80, 0x84, 0x88, 0x8c, 0x90, 0x94, 0x98, 0x9c, 0xa0, 0xa4, 0xa8, 0xac, 0xb0, 0xb4, 0xb8, 0xbc,
+    0xc0, 0xc4, 0xc8, 0xcc, 0xd0, 0xd4, 0xd8, 0xdc, 0xe0, 0xe4, 0xe8, 0xec, 0xf0, 0xf4, 0xf8, 0xff,
+];
+
+/// Encodes the default palette section: 16 RGB triplets.
+pub(crate) fn encode_default_palette(palette: &Palette) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PALETTE_ENTRIES * 3);
+    for color in palette {
+        out.extend_from_slice(color);
+    }
+    out
+}
+
+/// Encodes the gray ramp section: 64 shade bytes.
+pub(crate) fn encode_gray_ramp() -> Vec<u8> {
+    DEFAULT_GRAY_RAMP.to_vec()
+}
 
 /// Handle-addressed palette cache plus the working copy renderers read from.
 /// Activating a handle copies its colors into `working`; releasing a handle
@@ -242,12 +266,19 @@ mod tests {
     }
 
     #[test]
-    fn default_palette_matches_the_shipped_tables() {
+    fn default_palette_section_matches_the_const() {
         let tables = crate::tables::Tables::shipped_default();
         let section = tables.section(crate::tables::TAG_DEFAULT_PALETTE).unwrap();
         assert_eq!(section.len(), PALETTE_ENTRIES * 3);
         for (i, expected) in DEFAULT_PALETTE.iter().enumerate() {
             assert_eq!(&section[i * 3..i * 3 + 3], &expected[..]);
         }
+    }
+
+    #[test]
+    fn gray_ramp_section_matches_the_const() {
+        let tables = crate::tables::Tables::shipped_default();
+        let section = tables.section(crate::tables::TAG_GRAY_RAMP).unwrap();
+        assert_eq!(section, &DEFAULT_GRAY_RAMP[..]);
     }
 }

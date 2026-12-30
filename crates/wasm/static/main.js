@@ -55,7 +55,7 @@ function present(wasm, memory) {
 
 function recordLabel(type) {
   if (type === 0xff) return "scene change";
-  if (type >= 0x65 && type <= 0x6f) return `gag 0x${type.toString(16)}`;
+  if (type >= 0x01 && type <= 0xfe) return `gag ${type}`;
   return "unknown";
 }
 

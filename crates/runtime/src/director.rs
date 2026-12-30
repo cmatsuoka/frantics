@@ -46,6 +46,7 @@ const INTRO_HOLD_MS: u32 = 3_000;
 /// time. Build with `new`, load assets with `init`, then drive with `tick`.
 pub struct Runtime {
     settings: Settings,
+    tables: Tables,
     scheduler: Scheduler,
     ambient: Ambient,
     render: Render,
@@ -436,15 +437,17 @@ impl ActorSink for Driver<'_> {
 
 impl Runtime {
     /// Builds an idle runtime from settings, using the shipped default
-    /// content tables. No assets are loaded until `init`.
+    /// content tables. No assets are loaded until `init`, which also
+    /// derives the gag registry from the pack's record list.
     pub fn new(settings: Settings) -> Result<Self, Error> {
         let tables = Tables::with_blob(None)?;
         let scheduler = Scheduler::new(&tables)?;
         let ambient = Ambient::new(AmbientTables::from_tables(&tables)?);
-        let gag_registry = GagRegistry::from_tables(&tables)?;
+        let gag_registry = GagRegistry::empty();
         let sounds = SoundQueue::new(settings.sounds);
         Ok(Self {
             settings,
+            tables,
             scheduler,
             ambient,
             render: Render::new(
@@ -472,6 +475,18 @@ impl Runtime {
     /// and actor registration, the sprite-table preload (the scene build's
     /// first call preloads only), and the wipe object table load.
     pub fn init(&mut self, source: &dyn AssetSource, wall: &dyn host::Clock) -> Result<(), Error> {
+        self.gag_registry = GagRegistry::from_tables_or_derive(&self.tables, source)?;
+        if self.scheduler.tables().recipes().iter().any(|recipe| {
+            recipe.type_id != 0x00
+                && recipe.type_id != BARE_SCENE_CHANGE
+                && !self
+                    .gag_registry
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.id == u16::from(recipe.type_id))
+        }) {
+            return Err(Error::InvalidTables);
+        }
         if self.settings.sounds {
             for id in 1..=25u8 {
                 if source.wave(id).is_some() {
@@ -962,6 +977,14 @@ mod tests {
     impl AssetSource for TestSource<'_> {
         fn load(&self, name: &str) -> Option<&[u8]> {
             self.0.get(name).map(|record| record.payload.as_slice())
+        }
+
+        fn list(&self) -> Vec<String> {
+            self.0
+                .records
+                .iter()
+                .map(|record| record.name.clone())
+                .collect()
         }
     }
 
@@ -1672,6 +1695,26 @@ mod tests {
     }
 
     #[test]
+    fn init_rejects_recipes_whose_gag_types_are_missing_from_the_registry() {
+        let archive = load_archive();
+        let wall = FixedWall {
+            now: 1_000,
+            date: Date::new(2026, 12, 20),
+            hm: Hm::new(14, 45),
+        };
+        let source = TestSource(&archive);
+        let mut runtime = Runtime::new(shipped_settings()).unwrap();
+        let mut section = 1u16.to_le_bytes().to_vec();
+        section.extend_from_slice(&0x0065u16.to_le_bytes());
+        section.extend_from_slice(b"ACTIVITY.ADS");
+        section.extend_from_slice(&[0; 1]);
+        runtime
+            .tables
+            .set_section(crate::tables::TAG_ADS_REGISTRY, section);
+        assert_eq!(runtime.init(&source, &wall), Err(Error::InvalidTables));
+    }
+
+    #[test]
     fn sound_events_are_gated_by_enabled_and_loaded_waves() {
         let archive = load_archive();
         let wall = FixedWall {
@@ -1683,6 +1726,13 @@ mod tests {
         impl AssetSource for WaveSource<'_> {
             fn load(&self, name: &str) -> Option<&[u8]> {
                 self.0.get(name).map(|record| record.payload.as_slice())
+            }
+            fn list(&self) -> Vec<String> {
+                self.0
+                    .records
+                    .iter()
+                    .map(|record| record.name.clone())
+                    .collect()
             }
             fn wave(&self, id: u8) -> Option<&[u8]> {
                 if id == 1 {

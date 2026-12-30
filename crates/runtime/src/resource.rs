@@ -120,6 +120,14 @@ mod tests {
         fn load(&self, name: &str) -> Option<&[u8]> {
             self.0.get(name).map(|record| record.payload.as_slice())
         }
+
+        fn list(&self) -> Vec<String> {
+            self.0
+                .records
+                .iter()
+                .map(|record| record.name.clone())
+                .collect()
+        }
     }
 
     fn archive() -> Archive {
@@ -155,6 +163,10 @@ mod tests {
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case(name))
                 .map(|(_, bytes)| bytes.as_slice())
+        }
+
+        fn list(&self) -> Vec<String> {
+            self.0.iter().map(|(key, _)| key.clone()).collect()
         }
     }
 
@@ -201,6 +213,10 @@ mod tests {
             let (_, bytes) = self.entries.iter().find(|(key, _)| key == name)?;
             self.loads.set(self.loads.get() + 1);
             Some(bytes.as_slice())
+        }
+
+        fn list(&self) -> Vec<String> {
+            self.entries.iter().map(|(key, _)| key.clone()).collect()
         }
     }
 

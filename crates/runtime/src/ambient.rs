@@ -3,6 +3,7 @@
 //! props, foam, and holiday overlays.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use antics_assets::bmp::{BitmapSet, Frame};
 
@@ -39,6 +40,51 @@ pub struct BackgroundMovies {
     pub intro: String,
 }
 
+/// Shipped backdrop movie names: three random day variants, the night
+/// backdrop, and the startup intro.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BackgroundMovieNames {
+    pub day: [&'static str; 3],
+    pub night: &'static str,
+    pub intro: &'static str,
+}
+
+/// Shipped default backdrop movie names.
+pub const DEFAULT_BACKGROUND_MOVIES: BackgroundMovieNames = BackgroundMovieNames {
+    day: ["OCEAN00.SCR", "OCEAN01.SCR", "OCEAN02.SCR"],
+    night: "NIGHT.SCR",
+    intro: "INTRO.SCR",
+};
+
+// Role bytes naming each movie slot in the background-movies section.
+const ROLE_DAY_0: u8 = 0;
+const ROLE_DAY_1: u8 = 1;
+const ROLE_DAY_2: u8 = 2;
+const ROLE_NIGHT: u8 = 3;
+const ROLE_INTRO: u8 = 4;
+const ROLE_COUNT: usize = 5;
+
+/// Encodes the section: a count, then (role, length, name) entries in role
+/// order.
+pub(crate) fn encode_background_movies(movies: &BackgroundMovieNames) -> Vec<u8> {
+    let entries = [
+        (ROLE_DAY_0, movies.day[0]),
+        (ROLE_DAY_1, movies.day[1]),
+        (ROLE_DAY_2, movies.day[2]),
+        (ROLE_NIGHT, movies.night),
+        (ROLE_INTRO, movies.intro),
+    ];
+    let mut out = Vec::with_capacity(1 + entries.len() * 16);
+    out.push(entries.len() as u8);
+    for (role, name) in entries {
+        let bytes = name.as_bytes();
+        out.push(role);
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
 /// Where a holiday overlay attaches: a sprite index plus an anchor rect
 /// relative to the scene origin.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -66,6 +112,27 @@ impl HolidayAnchors {
     }
 }
 
+/// Shipped default holiday anchors for ids 1..=4, in id order.
+pub const DEFAULT_HOLIDAY_ANCHORS: [HolidayAnchor; 4] = [
+    HolidayAnchor { sprite: 0x0000, dx: 0x019b, dy: 0x012a, w: 40, h: 34 },
+    HolidayAnchor { sprite: 0x0002, dx: 0x0195, dy: 0x010b, w: 56, h: 65 },
+    HolidayAnchor { sprite: 0x0003, dx: 0x016a, dy: 0x009b, w: 152, h: 47 },
+    HolidayAnchor { sprite: 0x0001, dx: 0x014e, dy: 0x011e, w: 128, h: 48 },
+];
+
+/// Encodes the section as four 5-word records (sprite, dx, dy, w, h).
+pub(crate) fn encode_holiday_anchors(anchors: &[HolidayAnchor; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(anchors.len() * 10);
+    for anchor in anchors {
+        out.extend_from_slice(&anchor.sprite.to_le_bytes());
+        for value in [anchor.dx, anchor.dy, anchor.w, anchor.h] {
+            let word = value.clamp(0, u16::MAX as i32) as u16;
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    out
+}
+
 /// Frame tracks per wave kind: each row lists the shared-frame indexes
 /// a wave cycles through; the last entry (-1) ends the track. Rows are
 /// stored in reverse kind order (row 0 is kind 3).
@@ -85,6 +152,27 @@ impl WaveFrameTracks {
         };
         self.rows.get(index)
     }
+}
+
+/// Shipped default wave frame tracks: rows in reverse kind order (row 0 is
+/// kind 3), each ending in the -1 retire marker.
+pub const DEFAULT_WAVE_TRACKS: WaveFrameTracks = WaveFrameTracks {
+    rows: [
+        [26, 27, 28, 29, 28, 27, 26, -1],
+        [22, 23, 24, 25, 24, 23, 22, -1],
+        [18, 19, 20, 21, 20, 19, 18, -1],
+    ],
+};
+
+/// Encodes the tracks as three rows of eight signed bytes.
+pub(crate) fn encode_wave_tracks(tracks: &WaveFrameTracks) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    for row in &tracks.rows {
+        for &frame in row {
+            out.push(frame as u8);
+        }
+    }
+    out
 }
 
 /// Ambient content tables decoded from the resource pack.
@@ -107,7 +195,7 @@ fn parse_background_movies(section: &[u8]) -> Result<BackgroundMovies, Error> {
     let mut day: [Option<String>; 3] = [None, None, None];
     let mut night: Option<String> = None;
     let mut intro: Option<String> = None;
-    let mut seen = [false; 5];
+    let mut seen = [false; ROLE_COUNT];
     for _ in 0..count {
         let role = *section.get(cursor).ok_or(Error::InvalidTables)?;
         let len = *section.get(cursor + 1).ok_or(Error::InvalidTables)? as usize;
@@ -123,11 +211,11 @@ fn parse_background_movies(section: &[u8]) -> Result<BackgroundMovies, Error> {
         let name = String::from(core::str::from_utf8(bytes).map_err(|_| Error::InvalidTables)?);
         seen[role as usize] = true;
         match role {
-            0 => day[0] = Some(name),
-            1 => day[1] = Some(name),
-            2 => day[2] = Some(name),
-            3 => night = Some(name),
-            4 => intro = Some(name),
+            ROLE_DAY_0 => day[0] = Some(name),
+            ROLE_DAY_1 => day[1] = Some(name),
+            ROLE_DAY_2 => day[2] = Some(name),
+            ROLE_NIGHT => night = Some(name),
+            ROLE_INTRO => intro = Some(name),
             _ => return Err(Error::InvalidTables),
         }
         cursor = end;
@@ -2141,7 +2229,6 @@ mod tests {
     use crate::corpus;
     use crate::palette::ZERO;
     use crate::render::DEFAULT_FLUSH_ORDER;
-    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
     use antics_assets::archive::Archive;
@@ -2153,6 +2240,14 @@ mod tests {
         fn load(&self, name: &str) -> Option<&[u8]> {
             self.0.get(name).map(|record| record.payload.as_slice())
         }
+
+        fn list(&self) -> Vec<String> {
+            self.0
+                .records
+                .iter()
+                .map(|record| record.name.clone())
+                .collect()
+        }
     }
 
     struct EmptySource;
@@ -2160,6 +2255,10 @@ mod tests {
     impl AssetSource for EmptySource {
         fn load(&self, _name: &str) -> Option<&[u8]> {
             None
+        }
+
+        fn list(&self) -> Vec<String> {
+            Vec::new()
         }
     }
 
@@ -2171,6 +2270,10 @@ mod tests {
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case(name))
                 .map(|(_, bytes)| bytes.as_slice())
+        }
+
+        fn list(&self) -> Vec<String> {
+            self.0.iter().map(|(key, _)| key.clone()).collect()
         }
     }
 

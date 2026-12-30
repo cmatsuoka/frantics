@@ -1,6 +1,9 @@
 //! The host-facing boundary: clocks, assets, and input events the engine
 //! consumes. Implementations are provided by each presenter (WASM, native).
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 /// Calendar date supplied by the host clock.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Date {
@@ -40,6 +43,10 @@ pub trait Clock {
 /// filesystem itself; everything arrives as bytes keyed by record name.
 pub trait AssetSource {
     fn load(&self, name: &str) -> Option<&[u8]>;
+
+    /// Every record name in the pack (including loose overrides), used to
+    /// derive content the pack does not carry explicitly.
+    fn list(&self) -> Vec<String>;
 
     /// Sound data by wave id; defaults to unavailable so hosts without audio
     /// still run the full engine.
