@@ -21,11 +21,11 @@ use alloc::string::String;
 #[cfg(test)]
 use antics_assets::tables::{
     encode_default_palette, encode_file_names, encode_gray_ramp, encode_holiday_anchors,
-    encode_option_lists, encode_recipes, encode_scene_wipes, encode_transition,
-    encode_wave_tracks, encode_wipe_params, encode_wipe_rows, FileNames, TAG_DEFAULT_PALETTE,
-    TAG_FILE_NAMES, TAG_GRAY_RAMP, TAG_HOLIDAY_RECTS, TAG_OPTION_LISTS, TAG_RECIPE_POOL,
-    TAG_SCENE_WIPE_IDS, TAG_TRANSITION_MATRIX, TAG_WAVE_FRAME_TRACKS, TAG_WIPE_PARAMS,
-    TAG_WIPE_ROWS,
+    encode_option_lists, encode_recipes, encode_scene_wipes, encode_sting_sound,
+    encode_transition, encode_wave_tracks, encode_wipe_params, encode_wipe_rows, FileNames,
+    TAG_DEFAULT_PALETTE, TAG_FILE_NAMES, TAG_GRAY_RAMP, TAG_HOLIDAY_RECTS, TAG_OPTION_LISTS,
+    TAG_RECIPE_POOL, TAG_SCENE_WIPE_IDS, TAG_STING_SOUND, TAG_TRANSITION_MATRIX,
+    TAG_WAVE_FRAME_TRACKS, TAG_WIPE_PARAMS, TAG_WIPE_ROWS,
 };
 
 /// Shipped default playlist recipes: one selectable record per row. Every id
@@ -917,6 +917,9 @@ pub const DEFAULT_PALETTE: [[u8; 3]; 16] = [
     [255, 255, 255],
 ];
 
+/// Sound id the runtime plays when a special record starts.
+pub const DEFAULT_STING_SOUND: u8 = 25;
+
 /// Shipped default gray ramp: 64 shade bytes from 0x00 up to 0xff.
 pub const DEFAULT_GRAY_RAMP: [u8; 64] = [
     0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c,
@@ -960,6 +963,7 @@ fn tables_from_constants() -> Tables {
         encode_wave_tracks(&DEFAULT_WAVE_TRACKS),
     );
     tables.set_section(TAG_DEFAULT_PALETTE, encode_default_palette(&DEFAULT_PALETTE));
+    tables.set_section(TAG_STING_SOUND, encode_sting_sound(DEFAULT_STING_SOUND));
     tables.set_section(TAG_GRAY_RAMP, encode_gray_ramp(&DEFAULT_GRAY_RAMP));
     let names = FileNames {
         palette: Some(String::from("JOHNCAST.PAL")),

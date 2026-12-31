@@ -25,7 +25,9 @@ use crate::settings::Settings;
 use crate::sound::SoundQueue;
 use crate::time::{self, ActorSink, Master, MASTER_PERIOD_MS, TIMER_PERIOD_MS};
 use crate::ttm::{Layer, TtmHost};
-use antics_assets::tables::{AmbientTables, Recipe, Tables, WipeEntry};
+use antics_assets::tables::{
+    parse_sting_sound, TAG_STING_SOUND, AmbientTables, Recipe, Tables, WipeEntry,
+};
 
 /// Actor slot driven by the 16 ms master clock.
 const MASTER_SLOT: usize = 0;
@@ -33,8 +35,6 @@ const MASTER_SLOT: usize = 0;
 const DIRECTOR_SLOT: usize = 1;
 /// Record type id that changes scene and band only, with no gag.
 const BARE_SCENE_CHANGE: u8 = 0xFF;
-/// Sound played when a special record starts.
-const STING_SOUND_ID: u8 = 25;
 /// Cooldown floor and random range applied after a bare scene change.
 const COOLDOWN_MIN: u16 = 180;
 const COOLDOWN_RANGE: u16 = 240;
@@ -56,6 +56,7 @@ pub struct Runtime {
     gag_registry: GagRegistry,
     cache: resource::ResourceCache,
     wipe_objects: Option<BitmapSet>,
+    sting_sound: u8,
     ran_playlist: bool,
     rebuilds: u32,
     steps: u32,
@@ -480,6 +481,7 @@ impl Runtime {
             gag_registry,
             cache: resource::ResourceCache::new(),
             wipe_objects: None,
+            sting_sound: 0,
             ran_playlist: false,
             rebuilds: 0,
             steps: 0,
@@ -508,6 +510,11 @@ impl Runtime {
         self.scheduler = Scheduler::new(&tables)?;
         self.ambient = Ambient::new(AmbientTables::from_tables(&tables)?, names.clone());
         self.gag_registry = GagRegistry::from_tables_or_derive(&tables, source)?;
+        self.sting_sound = tables
+            .section(TAG_STING_SOUND)
+            .map(parse_sting_sound)
+            .transpose()?
+            .unwrap_or(0);
         if self.scheduler.tables().recipes().iter().any(|recipe| {
             recipe.type_id != 0x00
                 && recipe.type_id != BARE_SCENE_CHANGE
@@ -608,7 +615,9 @@ impl Runtime {
                 break;
             };
             if self.scheduler.special_record() == Some(index) {
-                self.sounds.play(STING_SOUND_ID);
+                if self.sting_sound != 0 {
+                    self.sounds.play(self.sting_sound);
+                }
                 self.scheduler.consume_special(index);
             }
             let bare = record.type_id == BARE_SCENE_CHANGE;

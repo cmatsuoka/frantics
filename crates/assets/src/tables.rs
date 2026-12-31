@@ -37,6 +37,7 @@ pub const TAG_WAVE_FRAME_TRACKS: [u8; 4] = *b"WFRM";
 pub const TAG_DEFAULT_PALETTE: [u8; 4] = *b"DPAL";
 pub const TAG_GRAY_RAMP: [u8; 4] = *b"GRAM";
 pub const TAG_FILE_NAMES: [u8; 4] = *b"FILR";
+pub const TAG_STING_SOUND: [u8; 4] = *b"STIN";
 
 /// One tagged payload inside a table container.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -756,6 +757,20 @@ pub fn encode_file_names(names: &FileNames) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// Encodes the sting section: the single sound id the runtime plays when
+/// a special record starts (0 disables the sting).
+pub fn encode_sting_sound(id: u8) -> Vec<u8> {
+    Vec::from([id])
+}
+
+/// Decodes the sting section: exactly one sound-id byte.
+pub fn parse_sting_sound(section: &[u8]) -> Result<u8, Error> {
+    match section {
+        [id] => Ok(*id),
+        _ => Err(Error::InvalidTables),
+    }
+}
+
 /// Ambient content tables decoded from the resource pack.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AmbientTables {
@@ -1071,5 +1086,13 @@ mod tests {
             ..FileNames::default()
         };
         assert_eq!(encode_file_names(&empty), Err(Error::InvalidName));
+    }
+
+    #[test]
+    fn sting_sound_round_trip_and_reject_malformed_sections() {
+        assert_eq!(encode_sting_sound(0x19), vec![0x19]);
+        assert_eq!(parse_sting_sound(&[0x19]), Ok(0x19));
+        assert_eq!(parse_sting_sound(&[]), Err(Error::InvalidTables));
+        assert_eq!(parse_sting_sound(&[1, 2]), Err(Error::InvalidTables));
     }
 }
