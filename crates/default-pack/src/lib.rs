@@ -22,7 +22,7 @@ extern crate alloc;
 use antics_assets::tables::{
     PropDef, Recipe, SceneWipeIds, SpawnRegion, SpriteOverlayAnchor, Tables, WaveFrameTracks, WipeEntry,
     WipeParam, SceneryOp, WaveZone, SCENE_COUNT, SCENERY_ACTION_DRAW, SCENERY_ACTION_REFRESH,
-    SCENERY_FLAG_BOUND, SCENERY_FLAG_WATERLINE, SCENERY_GATE_FULL, SCENERY_GATE_LINE,
+    SCENERY_FLAG_BOUND, SCENERY_FLAG_LOWER_BAND, SCENERY_GATE_FULL, SCENERY_GATE_LINE,
     SCENERY_MODE_FULL, SCENERY_MODE_LIGHT, SCENERY_VARIANT_ANY, WIPE_ID_COUNT,
 };
 
@@ -938,8 +938,8 @@ pub const DEFAULT_WAVE_ZONES: [&[WaveZone]; 2] = [
     ],
 ];
 
-/// Island waterline the light-mode trunk refresh is gated against.
-pub const DEFAULT_WATERLINE: i32 = 0x125;
+/// Lower band the light-mode trunk refresh is gated against.
+pub const DEFAULT_LOWER_BAND: i32 = 0x125;
 /// Bounding rect that gates the variant-specific scenery refresh ops.
 pub const DEFAULT_SCENERY_BOUND: WaveZone = WaveZone { dx: 0, dy: 0xD6, w: 0x280, h: 0x10A };
 
@@ -947,7 +947,7 @@ pub const DEFAULT_SCENERY_BOUND: WaveZone = WaveZone { dx: 0, dy: 0xD6, w: 0x280
 /// flags, dx, dy, w, h). Ops run in list order; per-op variant and mode
 /// filter which apply to a call.
 pub const DEFAULT_SCENERY_OPS: [SceneryOp; 14] = [
-    SceneryOp { variant: SCENERY_VARIANT_ANY, modes: SCENERY_MODE_LIGHT, action: SCENERY_ACTION_DRAW, id: 0x0D, gate_kind: SCENERY_GATE_FULL, flags: SCENERY_FLAG_WATERLINE, dx: 0x1BB, dy: 0x94, w: 0x16, h: 0x91 },
+    SceneryOp { variant: SCENERY_VARIANT_ANY, modes: SCENERY_MODE_LIGHT, action: SCENERY_ACTION_DRAW, id: 0x0D, gate_kind: SCENERY_GATE_FULL, flags: SCENERY_FLAG_LOWER_BAND, dx: 0x1BB, dy: 0x94, w: 0x16, h: 0x91 },
     SceneryOp { variant: 1, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_DRAW, id: 2, gate_kind: SCENERY_GATE_FULL, flags: SCENERY_FLAG_BOUND, dx: 0x97, dy: 0x148, w: 0x39, h: 0x1E },
     SceneryOp { variant: 1, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_REFRESH, id: 0x27, gate_kind: SCENERY_GATE_LINE, flags: SCENERY_FLAG_BOUND, dx: 0x82, dy: 0x154, w: 0x61, h: 0x1D },
     SceneryOp { variant: SCENERY_VARIANT_ANY, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_DRAW, id: 0, gate_kind: SCENERY_GATE_FULL, flags: SCENERY_FLAG_BOUND, dx: 0x121, dy: 0x117, w: 0x117, h: 0x33 },
@@ -1016,7 +1016,7 @@ fn tables_from_constants() -> Tables {
     tables.set_section(
         TAG_SCENERY,
         encode_scenery(&Scenery {
-            waterline: DEFAULT_WATERLINE,
+            lower_band: DEFAULT_LOWER_BAND,
             bound: DEFAULT_SCENERY_BOUND,
             ops: DEFAULT_SCENERY_OPS.to_vec(),
         }),

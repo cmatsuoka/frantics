@@ -20,7 +20,7 @@ use crate::time::Master;
 use antics_assets::tables::{
     decode_day_overlay_anchors, decode_sprite_overlay_anchors, AmbientTables, SpriteOverlayAnchor,
     PARAM_DAY_OVERLAY_ANCHORS, PARAM_SPRITE_OVERLAY_ANCHORS,
-    SCENERY_ACTION_REFRESH, SCENERY_FLAG_BOUND, SCENERY_FLAG_WATERLINE, SCENERY_GATE_LINE,
+    SCENERY_ACTION_REFRESH, SCENERY_FLAG_BOUND, SCENERY_FLAG_LOWER_BAND, SCENERY_GATE_LINE,
     SCENERY_MODE_FULL, SCENERY_MODE_LIGHT, SCENERY_VARIANT_ANY,
 };
 
@@ -1641,7 +1641,7 @@ fn refresh_prop_raw(
 
 /// Clipped refresh of the scenery and prop frames overlapping `rect`.
 /// `effect_mode` enables the fuller variant-specific refresh; without
-/// it only the trunk overlap above the waterline is redrawn. The ops,
+/// it only the trunk overlap above the lower band is redrawn. The ops,
 /// gates and their applicability all come from the pack's scenery program.
 fn detail_pass(
     ambient: &Ambient,
@@ -1690,8 +1690,8 @@ fn detail_pass(
             {
                 continue;
             }
-            if op.flags & SCENERY_FLAG_WATERLINE != 0
-                && rect.y.saturating_add(rect.h) >= origin.1 + scenery.waterline
+            if op.flags & SCENERY_FLAG_LOWER_BAND != 0
+                && rect.y.saturating_add(rect.h) >= origin.1 + scenery.lower_band
             {
                 continue;
             }

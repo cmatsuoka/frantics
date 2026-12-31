@@ -869,7 +869,7 @@ pub struct PropDef {
 }
 
 /// Scenery rect (scene-relative) that suppresses wave sprites fully
-/// contained in it; also the island bounding gate for the detail pass.
+/// contained in it; also the region bounding gate for the detail pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WaveZone {
     pub dx: i32,
@@ -889,11 +889,11 @@ pub const SCENERY_ACTION_REFRESH: u8 = 1;
 /// Gate: whole-rect overlap, or just the dirty rect's bottom edge line.
 pub const SCENERY_GATE_FULL: u8 = 0;
 pub const SCENERY_GATE_LINE: u8 = 1;
-/// Flags: gate by the island bounding rect, or by the waterline.
+/// Flags: gate by the bounding rect, or by the lower band.
 pub const SCENERY_FLAG_BOUND: u8 = 1;
-pub const SCENERY_FLAG_WATERLINE: u8 = 2;
+pub const SCENERY_FLAG_LOWER_BAND: u8 = 2;
 
-/// One clipped scenery refresh op in the island detail pass.
+/// One clipped scenery refresh op in the detail pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SceneryOp {
     pub variant: u8,
@@ -908,12 +908,12 @@ pub struct SceneryOp {
     pub h: i32,
 }
 
-/// The island scenery refresh program: shared gates plus an ordered op
+/// The scenery refresh program: shared gates plus an ordered op
 /// list. Ops run in list order; per-op `variant`/`modes`/`flags` filter
 /// which ops apply to a given call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scenery {
-    pub waterline: i32,
+    pub lower_band: i32,
     pub bound: WaveZone,
     pub ops: Vec<SceneryOp>,
 }
@@ -1015,11 +1015,11 @@ pub fn parse_wave_zones(section: &[u8]) -> Result<Vec<Vec<WaveZone>>, Error> {
     Ok(variants)
 }
 
-/// Encodes the scenery program: waterline, island bound, op count, then
+/// Encodes the scenery program: lower band, bound, op count, then
 /// each op as six flag bytes and a four-word gate rect.
 pub fn encode_scenery(scenery: &Scenery) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&scenery.waterline.to_le_bytes());
+    out.extend_from_slice(&scenery.lower_band.to_le_bytes());
     for value in [
         scenery.bound.dx,
         scenery.bound.dy,
@@ -1055,7 +1055,7 @@ pub fn parse_scenery(section: &[u8]) -> Result<Scenery, Error> {
     }
 
     let mut cursor = 0usize;
-    let waterline = take_i32(section, &mut cursor)?;
+    let lower_band = take_i32(section, &mut cursor)?;
     let bound = WaveZone {
         dx: take_i32(section, &mut cursor)?,
         dy: take_i32(section, &mut cursor)?,
@@ -1078,7 +1078,7 @@ pub fn parse_scenery(section: &[u8]) -> Result<Scenery, Error> {
             || header[1] & !(SCENERY_MODE_LIGHT | SCENERY_MODE_FULL) != 0
             || header[2] > SCENERY_ACTION_REFRESH
             || header[4] > SCENERY_GATE_LINE
-            || header[5] & !(SCENERY_FLAG_BOUND | SCENERY_FLAG_WATERLINE) != 0
+            || header[5] & !(SCENERY_FLAG_BOUND | SCENERY_FLAG_LOWER_BAND) != 0
         {
             return Err(Error::InvalidTables);
         }
@@ -1099,7 +1099,7 @@ pub fn parse_scenery(section: &[u8]) -> Result<Scenery, Error> {
         return Err(Error::InvalidTables);
     }
     Ok(Scenery {
-        waterline,
+        lower_band,
         bound,
         ops,
     })
@@ -1594,7 +1594,7 @@ mod tests {
         assert_eq!(parse_wave_zones(&[1, 2, 0]), Err(Error::InvalidTables));
 
         let scenery = Scenery {
-            waterline: 0x125,
+            lower_band: 0x125,
             bound: WaveZone { dx: 0, dy: 0xD6, w: 0x280, h: 0x10A },
             ops: vec![
                 SceneryOp {
@@ -1603,7 +1603,7 @@ mod tests {
                     action: SCENERY_ACTION_DRAW,
                     id: 0x0D,
                     gate_kind: SCENERY_GATE_FULL,
-                    flags: SCENERY_FLAG_WATERLINE,
+                    flags: SCENERY_FLAG_LOWER_BAND,
                     dx: 0x1BB, dy: 0x94, w: 0x16, h: 0x91,
                 },
                 SceneryOp {
