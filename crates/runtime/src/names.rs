@@ -159,7 +159,15 @@ fn expand(pattern: &[u8], records: &[String]) -> Vec<String> {
         .filter(|record| vin::matches(pattern, record.as_bytes()))
         .cloned()
         .collect();
-    matches.sort_by(|a, b| compare_names(a, b));
+    for i in 1..matches.len() {
+        let mut j = i;
+        while j > 0
+            && compare_names(&matches[j], &matches[j - 1]) == core::cmp::Ordering::Less
+        {
+            matches.swap(j, j - 1);
+            j -= 1;
+        }
+    }
     matches
 }
 

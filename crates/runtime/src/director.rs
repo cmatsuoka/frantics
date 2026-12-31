@@ -387,6 +387,26 @@ impl<'a> DirectorHost<'a> {
     }
 }
 
+fn isqrt(value: i64) -> i64 {
+    debug_assert!(value >= 0);
+    let mut remainder = value;
+    let mut result = 0i64;
+    let mut bit = 1i64 << 62;
+    while bit > remainder {
+        bit >>= 2;
+    }
+    while bit != 0 {
+        if remainder >= result + bit {
+            remainder -= result + bit;
+            result = (result >> 1) + bit;
+        } else {
+            result >>= 1;
+        }
+        bit >>= 2;
+    }
+    result
+}
+
 /// Rasterizes a circle as a point list: filled disks fill every row;
 /// outlines add a transposed pass so the top and bottom stay closed.
 fn ellipse_points(cx: i32, cy: i32, radius: i32, filled: bool) -> Vec<(i32, i32)> {
@@ -396,7 +416,7 @@ fn ellipse_points(cx: i32, cy: i32, radius: i32, filled: bool) -> Vec<(i32, i32)
     }
     let r2 = radius as i64 * radius as i64;
     for dy in -radius..=radius {
-        let dx = (r2 - dy as i64 * dy as i64).isqrt() as i32;
+        let dx = isqrt(r2 - dy as i64 * dy as i64) as i32;
         if filled {
             for px in cx - dx..=cx + dx {
                 points.push((px, cy + dy));
@@ -410,7 +430,7 @@ fn ellipse_points(cx: i32, cy: i32, radius: i32, filled: bool) -> Vec<(i32, i32)
         // Transposed pass: near the top/bottom the row pass jumps several
         // pixels sideways; column extrema keep the outline closed there.
         for dx in -radius..=radius {
-            let dy = (r2 - dx as i64 * dx as i64).isqrt() as i32;
+            let dy = isqrt(r2 - dx as i64 * dx as i64) as i32;
             points.push((cx + dx, cy - dy));
             points.push((cx + dx, cy + dy));
         }
@@ -935,43 +955,61 @@ impl Runtime {
     /// Names of the assets currently in use — the running gag's pack,
     /// sequences, objects, and the movie backdrop — for host display.
     pub fn resource_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.write_resource_names(&mut out);
         let mut names = Vec::new();
+        if out.is_empty() {
+            return names;
+        }
+        for line in out.split(|&byte| byte == b'\n') {
+            if let Ok(text) = core::str::from_utf8(line) {
+                names.push(String::from(text));
+            }
+        }
+        names
+    }
+
+    /// Writes the host name list into `out` as newline-separated names.
+    pub fn write_resource_names(&self, out: &mut Vec<u8>) {
         let gag_running = self
             .current_record()
             .is_some_and(|record| !record.is_armed() && record.type_id != BARE_SCENE_CHANGE);
         if gag_running {
             if let Some(name) = self.gag_registry.active_name() {
-                push_unique_name(&mut names, name);
+                push_unique_name(out, name);
             }
             let engine = self.gag_registry.engine();
             for label in engine.active_sequence_labels() {
-                push_unique_name(&mut names, label);
+                push_unique_name(out, label);
             }
             if let Some(file) = engine.active_file() {
-                push_unique_name(&mut names, file);
+                push_unique_name(out, file);
             }
             for name in engine.active_object_names() {
-                push_unique_name(&mut names, name);
+                push_unique_name(out, name);
             }
         }
         if let Some(crate::ambient::Backdrop::Movie(name)) =
             self.ambient.last_layout().map(|layout| &layout.backdrop)
         {
-            push_unique_name(&mut names, name.as_bytes());
+            push_unique_name(out, name.as_bytes());
         }
-        names
     }
 }
 
-/// Appends a name unless it is empty or already present.
-fn push_unique_name(names: &mut Vec<String>, bytes: &[u8]) {
-    if bytes.is_empty() {
+/// Appends a UTF-8 name unless it is empty or already present.
+fn push_unique_name(out: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.is_empty()
+        || bytes.iter().any(|&byte| byte == b'\n')
+        || core::str::from_utf8(bytes).is_err()
+        || out.split(|&byte| byte == b'\n').any(|existing| existing == bytes)
+    {
         return;
     }
-    let name = String::from_utf8_lossy(bytes);
-    if !names.iter().any(|existing| existing.as_str() == name.as_ref()) {
-        names.push(name.into_owned());
+    if !out.is_empty() {
+        out.push(b'\n');
     }
+    out.extend_from_slice(bytes);
 }
 
 #[cfg(test)]
@@ -1475,12 +1513,10 @@ mod tests {
         let mut names = Vec::new();
         push_unique_name(&mut names, b"ALPHA");
         push_unique_name(&mut names, b"");
+        push_unique_name(&mut names, b"\xff");
         push_unique_name(&mut names, b"BETA");
         push_unique_name(&mut names, b"ALPHA");
-        assert_eq!(
-            names,
-            vec![String::from("ALPHA"), String::from("BETA")]
-        );
+        assert_eq!(names.as_slice(), b"ALPHA\nBETA");
     }
 
     #[test]

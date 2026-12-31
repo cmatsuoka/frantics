@@ -1,26 +1,31 @@
 //! The shipped default content tables for the built-in pack.
 //!
-//! This crate holds pack *data* — the typed default constants and a builder
-//! that encodes them into an `ATBL` blob through the shared
-//! `antics-assets::tables` codecs. The engine itself ships no content; the
-//! shell injects these tables when an archive carries no `TABLES.ATBL`
-//! record, so a pristine pack keeps running without any tables in the
-//! runtime.
+//! This crate holds pack *data* — the typed default constants and the pinned
+//! `ATBL` wire image they encode to through the shared
+//! `antics-assets::tables` codecs (a test pins the two together). The engine
+//! itself ships no content; the shell injects these tables when an archive
+//! carries no `TABLES.ATBL` record, so a pristine pack keeps running without
+//! any tables in the runtime.
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
-use alloc::string::String;
+use antics_assets::tables::{
+    HolidayAnchor, Recipe, SceneWipeIds, Tables, WaveFrameTracks, WipeEntry, WipeParam,
+    SCENE_COUNT, WIPE_ID_COUNT,
+};
 
+#[cfg(test)]
+use alloc::string::String;
+#[cfg(test)]
 use antics_assets::tables::{
     encode_default_palette, encode_file_names, encode_gray_ramp, encode_holiday_anchors,
     encode_option_lists, encode_recipes, encode_scene_wipes, encode_transition,
-    encode_wave_tracks, encode_wipe_params, encode_wipe_rows, FileNames, HolidayAnchor, Recipe,
-    SceneWipeIds, Tables, WaveFrameTracks, WipeEntry, WipeParam, SCENE_COUNT, WIPE_ID_COUNT,
-    TAG_DEFAULT_PALETTE, TAG_FILE_NAMES, TAG_GRAY_RAMP, TAG_HOLIDAY_RECTS,
-    TAG_OPTION_LISTS, TAG_RECIPE_POOL, TAG_SCENE_WIPE_IDS, TAG_TRANSITION_MATRIX,
-    TAG_WAVE_FRAME_TRACKS, TAG_WIPE_PARAMS, TAG_WIPE_ROWS,
+    encode_wave_tracks, encode_wipe_params, encode_wipe_rows, FileNames, TAG_DEFAULT_PALETTE,
+    TAG_FILE_NAMES, TAG_GRAY_RAMP, TAG_HOLIDAY_RECTS, TAG_OPTION_LISTS, TAG_RECIPE_POOL,
+    TAG_SCENE_WIPE_IDS, TAG_TRANSITION_MATRIX, TAG_WAVE_FRAME_TRACKS, TAG_WIPE_PARAMS,
+    TAG_WIPE_ROWS,
 };
 
 /// Shipped default playlist recipes: one selectable record per row. Every id
@@ -921,12 +926,18 @@ pub const DEFAULT_GRAY_RAMP: [u8; 64] = [
 ];
 
 
-/// Builds the default pack's content tables: every shipped section except
-/// the gag registry (derived by the runtime from the pack's `.ADS` records)
-/// and the backdrop movie role section (resolved from the pack's load
-/// manifest). The file-names section supplies the engine's convention
-/// filenames, including the foam bitmap the shipped manifest omits.
+/// The default pack's content tables: the pinned `ATBL` wire image, decoded.
+/// It carries every shipped section except the gag registry (derived by the
+/// runtime from the pack's `.ADS` records) and the backdrop movie role
+/// section (resolved from the pack's load manifest). The `DEFAULT_*`
+/// constants are the readable source of truth; the tests prove they encode
+/// to this exact blob, so a stale pin fails the suite, not the runtime.
 pub fn tables() -> Tables {
+    Tables::parse(include_bytes!("../testdata/default-tables.atbl")).unwrap_or_default()
+}
+
+#[cfg(test)]
+fn tables_from_constants() -> Tables {
     let mut tables = Tables::default();
     tables.set_section(TAG_RECIPE_POOL, encode_recipes(&DEFAULT_RECIPES));
     tables.set_section(
@@ -973,6 +984,8 @@ mod tests {
     #[test]
     fn matches_the_frozen_wire_image() {
         let expected: &[u8] = include_bytes!("../testdata/default-tables.atbl");
+        let constants = tables_from_constants();
+        assert_eq!(constants.encode().as_slice(), expected);
         assert_eq!(tables().encode().as_slice(), expected);
     }
 

@@ -21,6 +21,7 @@ pub const MAGIC: [u8; 4] = *b"ATBL";
 pub const VERSION: u16 = 1;
 pub const HEADER_LEN: usize = 8;
 pub const SECTION_HEADER_LEN: usize = 8;
+const MAX_SECTIONS: usize = 1024;
 
 // Section tags known to the runtime; unknown tags are preserved verbatim.
 pub const TAG_TRANSITION_MATRIX: [u8; 4] = *b"TRAN";
@@ -61,11 +62,12 @@ impl Tables {
             return Err(Error::InvalidTables);
         }
         let count = u16::from_le_bytes([blob[6], blob[7]]) as usize;
-        if count > (blob.len() - HEADER_LEN) / SECTION_HEADER_LEN {
+        // Real packs carry ~a dozen sections; the cap keeps the linear
+        // duplicate-tag scan below cheap on untrusted input.
+        if count > MAX_SECTIONS.min((blob.len() - HEADER_LEN) / SECTION_HEADER_LEN) {
             return Err(Error::InvalidTables);
         }
         let mut sections: Vec<Section> = Vec::with_capacity(count);
-        let mut tags: Vec<[u8; 4]> = Vec::with_capacity(count);
         let mut cursor = HEADER_LEN;
         for _ in 0..count {
             let header_end = cursor
@@ -90,7 +92,9 @@ impl Tables {
             if end > blob.len() {
                 return Err(Error::InvalidTables);
             }
-            tags.push(tag);
+            if sections.iter().any(|section| section.tag == tag) {
+                return Err(Error::InvalidTables);
+            }
             sections.push(Section {
                 tag,
                 data: blob[header_end..end].to_vec(),
@@ -100,16 +104,18 @@ impl Tables {
         if cursor != blob.len() {
             return Err(Error::InvalidTables);
         }
-        tags.sort_unstable();
-        if tags.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(Error::InvalidTables);
-        }
         Ok(Self { sections })
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut ordered = self.sections.clone();
-        ordered.sort_by(|a, b| a.tag.cmp(&b.tag));
+        for i in 1..ordered.len() {
+            let mut j = i;
+            while j > 0 && ordered[j].tag < ordered[j - 1].tag {
+                ordered.swap(j, j - 1);
+                j -= 1;
+            }
+        }
         // Container limits: sections beyond u16::MAX and data beyond u32::MAX
         // are truncated on encode; shipped and edited packs stay well within
         // both limits.

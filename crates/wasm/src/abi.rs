@@ -43,7 +43,7 @@ struct PreviewState {
     runtime: Runtime,
     date: Date,
     hm: Hm,
-    waves: [Vec<u8>; WAVE_SLOTS],
+    waves: Vec<Vec<u8>>,
     tables: Option<Vec<u8>>,
     dirty_staging: Vec<u16>,
     debug_staging: Vec<u32>,
@@ -187,7 +187,7 @@ pub extern "C" fn antics_set_archive(
         runtime,
         date: Date::new(2000, 1, 1),
         hm: Hm::new(12, 0),
-        waves: core::array::from_fn(|_| Vec::new()),
+        waves: (0..WAVE_SLOTS).map(|_| Vec::new()).collect(),
         tables: None,
         dirty_staging: Vec::new(),
         debug_staging: Vec::new(),
@@ -228,8 +228,7 @@ pub extern "C" fn antics_set_wave(id: u32, ptr: u32, len: u32) -> i32 {
     let Some(state) = state().as_mut() else {
         return ERR_NOT_INIT;
     };
-    state.waves[id as usize - 1].clear();
-    state.waves[id as usize - 1].extend_from_slice(bytes);
+    state.waves[id as usize - 1] = bytes.to_vec();
     0
 }
 
@@ -470,21 +469,13 @@ pub extern "C" fn antics_dirty_ptr() -> u32 {
     let Some(state) = state().as_mut() else {
         return 0;
     };
-    let staging: Vec<u16> = state
-        .runtime
-        .framebuffer()
-        .dirty
-        .iter()
-        .flat_map(|rect| {
-            [
-                rect.x.clamp(0, u16::MAX as i32) as u16,
-                rect.y.clamp(0, u16::MAX as i32) as u16,
-                rect.w.clamp(0, u16::MAX as i32) as u16,
-                rect.h.clamp(0, u16::MAX as i32) as u16,
-            ]
-        })
-        .collect();
-    state.dirty_staging = staging;
+    state.dirty_staging.clear();
+    for rect in &state.runtime.framebuffer().dirty {
+        state.dirty_staging.push(rect.x.clamp(0, u16::MAX as i32) as u16);
+        state.dirty_staging.push(rect.y.clamp(0, u16::MAX as i32) as u16);
+        state.dirty_staging.push(rect.w.clamp(0, u16::MAX as i32) as u16);
+        state.dirty_staging.push(rect.h.clamp(0, u16::MAX as i32) as u16);
+    }
     state.dirty_staging.as_ptr() as u32
 }
 
@@ -537,12 +528,9 @@ pub extern "C" fn antics_names_ptr() -> u32 {
         return 0;
     };
     state.names_staging.clear();
-    for name in state.runtime.resource_names() {
-        if !state.names_staging.is_empty() {
-            state.names_staging.push(b'\n');
-        }
-        state.names_staging.extend_from_slice(name.as_bytes());
-    }
+    state
+        .runtime
+        .write_resource_names(&mut state.names_staging);
     state.names_staging.as_ptr() as u32
 }
 

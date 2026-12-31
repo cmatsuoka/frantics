@@ -1067,6 +1067,12 @@ pub struct GagRegistry {
     engine: AdsEngine,
 }
 
+fn name_order(a: &str, b: &str) -> core::cmp::Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_uppercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_uppercase()))
+}
+
 impl GagRegistry {
     /// A registry with no entries; `init` replaces it with the derived or
     /// table-backed one once the pack's record list is available.
@@ -1105,12 +1111,13 @@ impl GagRegistry {
                 bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".ADS")
             })
             .collect();
-        names.sort_by(|a, b| {
-            a.as_bytes()
-                .iter()
-                .map(u8::to_ascii_uppercase)
-                .cmp(b.as_bytes().iter().map(u8::to_ascii_uppercase))
-        });
+        for i in 1..names.len() {
+            let mut j = i;
+            while j > 0 && name_order(&names[j], &names[j - 1]) == core::cmp::Ordering::Less {
+                names.swap(j, j - 1);
+                j -= 1;
+            }
+        }
         names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         if names.len() > 0xFE {
             return Err(Error::InvalidInput);

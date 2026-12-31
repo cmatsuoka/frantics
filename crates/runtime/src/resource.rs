@@ -24,11 +24,17 @@ pub fn is_supported_scene(scr: &Scr) -> bool {
 
 fn normalize_name(name: &str) -> String {
     // Archive lookup uses the basename and uppercased ASCII names.
-    let base = match name.rfind(|c| c == ':' || c == '\\' || c == '/') {
-        Some(index) => &name[index + 1..],
-        None => name,
-    };
-    base.chars().map(|c| c.to_ascii_uppercase()).collect()
+    let mut start = 0;
+    for (index, &byte) in name.as_bytes().iter().enumerate() {
+        if byte == b':' || byte == b'\\' || byte == b'/' {
+            start = index + 1;
+        }
+    }
+    name.get(start..)
+        .unwrap_or(name)
+        .chars()
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
 }
 
 pub fn load_palette(source: &dyn AssetSource, name: &str) -> Result<Palette, Error> {
