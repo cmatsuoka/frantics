@@ -41,6 +41,10 @@ const COOLDOWN_RANGE: u16 = 240;
 /// Startup image hold before the first show rebuild (see `tick`).
 const INTRO_HOLD_MS: u32 = 3_000;
 
+/// Sound slot the sting plays when the pack carries no sting section; an
+/// explicit section value of 0 still disables the sting.
+const STING_SOUND_ID: u8 = 25;
+
 /// Top-level runtime: owns every subsystem and advances the show on host
 /// time. Build with `new`, load assets with `init`, then drive with `tick`.
 pub struct Runtime {
@@ -507,14 +511,19 @@ impl Runtime {
             None => return Err(Error::InvalidTables),
         };
         let names = crate::names::resolve(&tables, source)?;
+        let dims = resource::frame_dims(source, &names.shared)?;
+        let ambient_defaults = crate::derive::ambient_defaults(&tables, &dims)?;
         self.scheduler = Scheduler::new(&tables)?;
-        self.ambient = Ambient::new(AmbientTables::from_tables(&tables)?, names.clone());
+        self.ambient = Ambient::new(
+            AmbientTables::from_tables(&tables, ambient_defaults)?,
+            names.clone(),
+        );
         self.gag_registry = GagRegistry::from_tables_or_derive(&tables, source)?;
         self.sting_sound = tables
             .section(TAG_STING_SOUND)
             .map(parse_sting_sound)
             .transpose()?
-            .unwrap_or(0);
+            .unwrap_or(STING_SOUND_ID);
         if self.scheduler.tables().recipes().iter().any(|recipe| {
             recipe.type_id != 0x00
                 && recipe.type_id != BARE_SCENE_CHANGE
@@ -1805,6 +1814,30 @@ mod tests {
             prev = fb.clone();
         }
         assert!(animated, "the gag animates while observed");
+    }
+
+    #[test]
+    fn sting_falls_back_to_the_top_slot_and_honours_overrides() {
+        let archive = load_archive();
+        let wall = FixedWall {
+            now: 1_000,
+            date: Date::new(2026, 12, 20),
+            hm: Hm::new(14, 45),
+        };
+        let source = TestSource(&archive);
+        let mut runtime = Runtime::new(shipped_settings()).unwrap();
+        runtime.set_tables(antics_default_pack::tables());
+        runtime.init(&source, &wall).unwrap();
+        assert_eq!(runtime.sting_sound, STING_SOUND_ID);
+
+        let mut runtime = Runtime::new(shipped_settings()).unwrap();
+        let mut tables = antics_default_pack::tables();
+        let mut section = Vec::new();
+        section.push(0u8);
+        tables.set_section(antics_assets::tables::TAG_STING_SOUND, section);
+        runtime.set_tables(tables);
+        runtime.init(&source, &wall).unwrap();
+        assert_eq!(runtime.sting_sound, 0, "an explicit 0 disables the sting");
     }
 
     #[test]

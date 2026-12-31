@@ -4,7 +4,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use antics_assets::bmp::BitmapSet;
+use antics_assets::bmp::{self, BitmapSet};
 use antics_assets::pal::Palette as AssetPalette;
 use antics_assets::scr::Scr;
 
@@ -51,6 +51,13 @@ pub fn load_scene(source: &dyn AssetSource, name: &str) -> Result<Scr, Error> {
         return Err(Error::Unsupported);
     }
     Ok(scr)
+}
+
+/// Reads a bitmap record's frame dimensions without decoding pixel data.
+pub fn frame_dims(source: &dyn AssetSource, name: &str) -> Result<Vec<(u16, u16)>, Error> {
+    let name = normalize_name(name);
+    let payload = source.load(&name).ok_or(Error::NotFound)?;
+    Ok(bmp::frame_dims(payload)?)
 }
 
 pub fn load_bitmap(source: &dyn AssetSource, name: &str) -> Result<BitmapSet, Error> {

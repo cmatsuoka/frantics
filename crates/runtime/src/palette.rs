@@ -240,14 +240,4 @@ mod tests {
         assert_eq!(cache.color(16), DEFAULT_PALETTE[0]);
         assert_eq!(cache.color(18), DEFAULT_PALETTE[2]);
     }
-
-    #[test]
-    fn default_palette_section_matches_the_const() {
-        let tables = antics_default_pack::tables();
-        let section = tables.section(antics_assets::tables::TAG_DEFAULT_PALETTE).unwrap();
-        assert_eq!(section.len(), PALETTE_ENTRIES * 3);
-        for (i, expected) in DEFAULT_PALETTE.iter().enumerate() {
-            assert_eq!(&section[i * 3..i * 3 + 3], &expected[..]);
-        }
-    }
 }

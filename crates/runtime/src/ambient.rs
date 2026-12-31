@@ -618,20 +618,34 @@ impl Ambient {
     fn init_drifter_table(&mut self, assets: &AmbientAssets, rng: &mut Rng) {
         self.drifter_budgets = DRIFTER_BUDGETS;
         self.wind = if dice(rng, &[0x32]) == 0 { 1 } else { -1 };
-        const KIND_IDS: [u8; 3] = [0x0F, 0x10, 0x11];
+        let Some(drifter) = self.tables.spawn.drifter.as_ref()
+        else {
+            for index in 0..DRIFTER_SLOTS {
+                self.drifters[index] = DrifterSlot::default();
+            }
+            return;
+        };
         for index in 0..DRIFTER_SLOTS {
             let mut slot = DrifterSlot::default();
             if dice(rng, &[0x1E]) != 0 {
                 let roll = dice(rng, &[5, 10, 0x0F]);
                 let selected = select_drifter_kind(roll, &mut self.drifter_budgets);
                 if let Some(kind) = selected {
-                    let id = KIND_IDS[kind] as usize;
+                    let id = drifter.frames[kind.min(2)] as usize;
                     let frame_dims = assets
                         .shared
                         .frames
                         .get(id)
                         .map(|frame| (frame.width as i32, frame.height as i32));
-                    let spawned = spawn_position(rng, 0, 1, 0x280, 0x8B, frame_dims);
+                    let region = drifter.init;
+                    let spawned = spawn_position(
+                        rng,
+                        region.base_x,
+                        region.base_y,
+                        region.jitter_x,
+                        region.jitter_y,
+                        frame_dims,
+                    );
                     let period = (rng.next_u16() % 5) as u16 + 6;
                     let phase = rng.next_u16() % period;
                     if let Some((x, y)) = spawned {
@@ -999,6 +1013,7 @@ impl Ambient {
         master: &mut Master,
     ) -> Result<(), Error> {
         let count = (self.wave_count as usize).min(WAVE_SLOTS);
+        let spawn = &self.tables.spawn;
         let origin = self.scene_origin;
         let variant = self.modes.layout_variant.unwrap_or(0) & 1;
         let water_step = master.water_step == 0;
@@ -1015,29 +1030,29 @@ impl Ambient {
                         1 => {
                             if self.wave_budgets[0] != 0 {
                                 let period = (rng.next_u16() % 0x1E) as u16 + 10;
-                                let (x, y) = spawn_position(rng, 0, 0xD6, 0x280, 0x23, None)
-                                    .unwrap_or((0, 0));
-                                let first = rect_relation(
-                                    x,
-                                    y,
-                                    1,
-                                    1,
-                                    origin.0 + 0x1BB,
-                                    origin.1 + 0x94,
-                                    0x16,
-                                    0x91,
-                                );
-                                let second = rect_relation(
-                                    x,
-                                    y,
-                                    1,
-                                    1,
-                                    origin.0 + 0x16E,
-                                    origin.1 + 0x7A,
-                                    0x94,
-                                    0x45,
-                                );
-                                if first == 0 && second == 0 {
+                                let region = spawn.wave_type0;
+                                let (x, y) = spawn_position(
+                                    rng,
+                                    region.base_x,
+                                    region.base_y,
+                                    region.jitter_x,
+                                    region.jitter_y,
+                                    None,
+                                )
+                                .unwrap_or((0, 0));
+                                let blocked = spawn.wave_type0_anchors.iter().any(|anchor| {
+                                    rect_relation(
+                                        x,
+                                        y,
+                                        1,
+                                        1,
+                                        origin.0 + anchor.dx,
+                                        origin.1 + anchor.dy,
+                                        anchor.w,
+                                        anchor.h,
+                                    ) != 0
+                                });
+                                if !blocked {
                                     self.wave_budgets[0] -= 1;
                                     self.waves[index] = WaveSlot {
                                         active: x != 0 || y != 0,
@@ -1055,14 +1070,16 @@ impl Ambient {
                             let kind = (roll - 1) as usize;
                             if self.wave_budgets[kind] != 0 {
                                 let period = dice(rng, &[0x1E, 0x32]) as u16;
-                                let (base_x, base_y, jitter_x, jitter_y) = match kind {
-                                    1 => (-10, 0xF9, 0x28A, 0x28),
-                                    2 => (-40, 0x121, 0x2A8, 0x5D),
-                                    _ => (-70, 0x17E, 0x2C6, 0x8E),
-                                };
-                                let (x, y) =
-                                    spawn_position(rng, base_x, base_y, jitter_x, jitter_y, None)
-                                        .unwrap_or((0, 0));
+                                let region = spawn.wave_kinds[kind - 1];
+                                let (x, y) = spawn_position(
+                                    rng,
+                                    region.base_x,
+                                    region.base_y,
+                                    region.jitter_x,
+                                    region.jitter_y,
+                                    None,
+                                )
+                                .unwrap_or((0, 0));
                                 self.wave_budgets[kind] -= 1;
                                 self.waves[index] = WaveSlot {
                                     active: x != 0 || y != 0,
@@ -1226,7 +1243,10 @@ impl Ambient {
         rng: &mut Rng,
     ) -> Result<(), Error> {
         let count = (self.drifter_count as usize).min(DRIFTER_SLOTS);
-        const KIND_IDS: [u8; 3] = [0x0F, 0x10, 0x11];
+        let Some(drifter) = self.tables.spawn.drifter.as_ref()
+        else {
+            return Ok(());
+        };
         let scene_width = render.buffers.width;
         for index in 0..count {
             if self.drifters[index].active {
@@ -1252,14 +1272,22 @@ impl Ambient {
                 self.drifters[index] = DrifterSlot::default();
                 continue;
             };
-            let id = KIND_IDS[kind] as usize;
+            let id = drifter.frames[kind.min(2)] as usize;
             let frame_dims = assets
                 .shared
                 .frames
                 .get(id)
                 .map(|frame| (frame.width as i32, frame.height as i32));
-            let base_x = if self.wind == 1 { -1000 } else { scene_width };
-            let spawned = spawn_position(rng, base_x, 1, 1000, 0x8B, frame_dims);
+            let region = drifter.pass;
+            let base_x = if self.wind == 1 { -drifter.edge } else { scene_width };
+            let spawned = spawn_position(
+                rng,
+                base_x,
+                region.base_y,
+                region.jitter_x,
+                region.jitter_y,
+                frame_dims,
+            );
             let period = (rng.next_u16() % 5) as u16 + 6;
             match spawned {
                 Some((x, y)) => {
@@ -1287,7 +1315,7 @@ impl Ambient {
             }
             if self.drifters[index].countdown == 0 {
                 let kind = self.drifters[index].kind as usize;
-                let frame = assets.shared.frames.get(KIND_IDS[kind.min(2)] as usize);
+                let frame = assets.shared.frames.get(drifter.frames[kind.min(2)] as usize);
                 if let Some(frame) = frame {
                     let rect = Rect::new(
                         self.drifters[index].x,
@@ -1324,7 +1352,7 @@ impl Ambient {
                 continue;
             }
             let kind = self.drifters[index].kind as usize;
-            let Some(frame) = assets.shared.frames.get(KIND_IDS[kind.min(2)] as usize) else {
+            let Some(frame) = assets.shared.frames.get(drifter.frames[kind.min(2)] as usize) else {
                 continue;
             };
             let rect = Rect::new(
@@ -1466,11 +1494,10 @@ impl Ambient {
             return Ok(());
         };
         let variant = self.modes.layout_variant.unwrap_or(0) & 1;
-        let (dx, dy) = if variant == 0 {
-            (0x201, 0x10A)
-        } else {
-            (0x212, 0x119)
+        let Some(foam) = self.tables.foam else {
+            return Ok(());
         };
+        let (dx, dy) = foam[variant as usize];
         let x = self.scene_origin.0 + dx;
         let y = self.scene_origin.1 + dy;
         let rect = Rect::new(x, y, frame.width as i32, frame.height as i32);
@@ -1733,7 +1760,19 @@ mod tests {
     }
 
     fn shipped_tables() -> AmbientTables {
-        AmbientTables::from_tables(&antics_default_pack::tables()).unwrap()
+        AmbientTables::from_tables(
+            &antics_default_pack::tables(),
+            crate::derive::shipped_ambient_defaults(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn foam_ships_as_an_authored_pack_section() {
+        assert_eq!(
+            shipped_tables().foam,
+            Some(antics_default_pack::DEFAULT_FOAM)
+        );
     }
 
     fn shipped_names() -> SceneNames {
@@ -1927,7 +1966,11 @@ mod tests {
 
     #[test]
     fn rejects_malformed_ambient_table_sections() {
-        let base = antics_default_pack::tables();
+        let mut base = antics_default_pack::tables();
+        base.set_section(
+            TAG_WAVE_FRAME_TRACKS,
+            antics_assets::tables::encode_wave_tracks(&antics_default_pack::DEFAULT_WAVE_TRACKS),
+        );
 
         use antics_assets::tables::parse_background_movies;
         assert_eq!(
@@ -1954,7 +1997,7 @@ mod tests {
         let mut tables = base.clone();
         tables.set_section(TAG_HOLIDAY_RECTS, vec![0; 39]);
         assert_eq!(
-            AmbientTables::from_tables(&tables),
+            AmbientTables::from_tables(&tables, crate::derive::shipped_ambient_defaults()),
             Err(antics_assets::Error::InvalidTables)
         );
 
@@ -1964,14 +2007,14 @@ mod tests {
         zero_dim[7] = 0;
         tables.set_section(TAG_HOLIDAY_RECTS, zero_dim);
         assert_eq!(
-            AmbientTables::from_tables(&tables),
+            AmbientTables::from_tables(&tables, crate::derive::shipped_ambient_defaults()),
             Err(antics_assets::Error::InvalidTables)
         );
 
         let mut tables = base.clone();
         tables.set_section(TAG_WAVE_FRAME_TRACKS, vec![0; 23]);
         assert_eq!(
-            AmbientTables::from_tables(&tables),
+            AmbientTables::from_tables(&tables, crate::derive::shipped_ambient_defaults()),
             Err(antics_assets::Error::InvalidTables)
         );
 
@@ -1980,7 +2023,7 @@ mod tests {
         bad_terminator[7] = 0;
         tables.set_section(TAG_WAVE_FRAME_TRACKS, bad_terminator);
         assert_eq!(
-            AmbientTables::from_tables(&tables),
+            AmbientTables::from_tables(&tables, crate::derive::shipped_ambient_defaults()),
             Err(antics_assets::Error::InvalidTables)
         );
 
@@ -1989,7 +2032,7 @@ mod tests {
         early_negative[0] = 0xFF;
         tables.set_section(TAG_WAVE_FRAME_TRACKS, early_negative);
         assert_eq!(
-            AmbientTables::from_tables(&tables),
+            AmbientTables::from_tables(&tables, crate::derive::shipped_ambient_defaults()),
             Err(antics_assets::Error::InvalidTables)
         );
     }
@@ -2660,7 +2703,10 @@ mod tests {
         let custom = BytesSource(custom_source);
         let names = crate::names::resolve(&blob_tables, &custom).unwrap();
         assert_eq!(names.day[0], "CUSTOM0.SCR");
-        let tables = AmbientTables::from_tables(&blob_tables).unwrap();
+        let tables = AmbientTables::from_tables(&blob_tables, {
+            crate::derive::ambient_defaults(&blob_tables, &crate::derive::shipped_dims()).unwrap()
+        })
+        .unwrap();
         let mut ambient = Ambient::new(tables, names);
         let mut settings = shipped_settings();
         settings.waves = false;

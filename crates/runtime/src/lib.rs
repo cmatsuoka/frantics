@@ -10,6 +10,7 @@ extern crate alloc;
 
 pub mod ads;
 pub mod ambient;
+pub mod derive;
 pub mod director;
 pub mod dirty;
 pub mod error;

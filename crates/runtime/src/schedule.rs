@@ -814,6 +814,24 @@ mod tests {
     #[test]
     fn default_tables_expose_scheduling_data() {
         let tables = ScheduleTables::from_tables(&antics_default_pack::tables()).unwrap();
+        // The blob no longer ships the transition matrix or scene wipe
+        // ids; the loader generates both, and they must match the
+        // reference values exactly.
+        let default_transition = antics_default_pack::DEFAULT_TRANSITION;
+        for from in 0..6u8 {
+            for to in 0..6u8 {
+                let expected = default_transition[from as usize][to as usize];
+                let got = tables.transition_list(from + 1, to + 1);
+                if expected == 0 {
+                    assert_eq!(got, None, "diagonal {from}->{to}");
+                } else {
+                    assert_eq!(got, Some(expected as usize - 1), "{from}->{to}");
+                }
+            }
+        }
+        for (index, expected) in antics_default_pack::DEFAULT_SCENE_WIPES.iter().enumerate() {
+            assert_eq!(tables.scene_wipe_ids(index as u8 + 1), Some(*expected));
+        }
         assert_eq!(tables.recipes().len(), 80);
         assert_eq!(tables.recipes()[0].id, 0x00c8);
         assert_eq!(tables.recipes()[0].sub_id, 0);

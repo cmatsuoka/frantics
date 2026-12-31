@@ -31,34 +31,33 @@ impl Chunk {
     }
 }
 
+/// Splits the leading chunk off `stream`: returns its tag, container
+/// flag, payload slice, and the number of bytes consumed. The single
+/// framing decoder both the chunk list and the direct readers use.
+pub fn split(stream: &[u8]) -> Result<([u8; 4], bool, &[u8], usize), Error> {
+    let header = stream.get(..8).ok_or(Error::Truncated)?;
+    let mut tag = [0u8; 4];
+    tag.copy_from_slice(&header[..4]);
+    let raw = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let end = 8usize
+        .checked_add((raw & LENGTH_MASK) as usize)
+        .ok_or(Error::Truncated)?;
+    let data = stream.get(8..end).ok_or(Error::Truncated)?;
+    Ok((tag, raw & FLAG_CONTAINER != 0, data, end))
+}
+
 /// Parse a flat chunk stream, retaining each chunk's raw payload.
 pub fn parse(stream: &[u8]) -> Result<Vec<Chunk>, Error> {
     let mut chunks = Vec::new();
     let mut pos = 0usize;
     while pos < stream.len() {
-        let header_end = pos.checked_add(8).ok_or(Error::Truncated)?;
-        if header_end > stream.len() {
-            return Err(Error::Truncated);
-        }
-        let mut tag = [0u8; 4];
-        tag.copy_from_slice(&stream[pos..pos + 4]);
-        let raw = u32::from_le_bytes([
-            stream[pos + 4],
-            stream[pos + 5],
-            stream[pos + 6],
-            stream[pos + 7],
-        ]);
-        let len = (raw & LENGTH_MASK) as usize;
-        let data_end = header_end.checked_add(len).ok_or(Error::Truncated)?;
-        if data_end > stream.len() {
-            return Err(Error::Truncated);
-        }
+        let (tag, container, data, used) = split(&stream[pos..])?;
         chunks.push(Chunk {
             tag,
-            container: raw & FLAG_CONTAINER != 0,
-            data: stream[header_end..data_end].to_vec(),
+            container,
+            data: data.to_vec(),
         });
-        pos = data_end;
+        pos += used;
     }
     Ok(chunks)
 }

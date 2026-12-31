@@ -2,18 +2,25 @@
 //!
 //! This crate holds pack *data* — the typed default constants and the pinned
 //! `ATBL` wire image they encode to through the shared
-//! `antics-assets::tables` codecs (a test pins the two together). The engine
-//! itself ships no content; the shell injects these tables when an archive
-//! carries no `TABLES.ATBL` record, so a pristine pack keeps running without
-//! any tables in the runtime.
+//! `antics-assets::tables` codecs (a test pins the two together). The blob
+//! carries only the authored content: show design, wipe art, holiday
+//! anchors, scenery program, foam anchors, and file names. Sections the
+//! runtime generates at init (transition ranking, scene wipe ids, wave
+//! tracks, props, wave zones, spawn mechanics) are not shipped here; the
+//! palette and gray ramp come from the pack's `PAL` asset plus the engine
+//! fallback, and the sting defaults to an engine constant. The `DEFAULT_*`
+//! constants for generated values are kept as the parity oracles the
+//! runtime tests compare generation against. The shell injects these
+//! tables when an archive carries no `TABLES.ATBL` record, so a pristine
+//! pack keeps running without any tables in the runtime.
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
 use antics_assets::tables::{
-    HolidayAnchor, PropDef, Recipe, SceneWipeIds, Tables, WaveFrameTracks, WipeEntry, WipeParam,
-    SceneryOp, WaveZone, SCENE_COUNT, SCENERY_ACTION_DRAW, SCENERY_ACTION_REFRESH,
+    HolidayAnchor, PropDef, Recipe, SceneWipeIds, SpawnRegion, Tables, WaveFrameTracks, WipeEntry,
+    WipeParam, SceneryOp, WaveZone, SCENE_COUNT, SCENERY_ACTION_DRAW, SCENERY_ACTION_REFRESH,
     SCENERY_FLAG_BOUND, SCENERY_FLAG_WATERLINE, SCENERY_GATE_FULL, SCENERY_GATE_LINE,
     SCENERY_MODE_FULL, SCENERY_MODE_LIGHT, SCENERY_VARIANT_ANY, WIPE_ID_COUNT,
 };
@@ -22,11 +29,9 @@ use antics_assets::tables::{
 use alloc::string::String;
 #[cfg(test)]
 use antics_assets::tables::{
-    encode_default_palette, encode_file_names, encode_gray_ramp, encode_holiday_anchors,
-    encode_option_lists, encode_props, encode_recipes, encode_scene_wipes, encode_scenery,
-    encode_sting_sound, encode_transition, encode_wave_tracks, encode_wave_zones,
-    encode_wipe_params, encode_wipe_rows, FileNames, Scenery, TAG_DEFAULT_PALETTE,
-    TAG_FILE_NAMES, TAG_GRAY_RAMP, TAG_HOLIDAY_RECTS, TAG_OPTION_LISTS, TAG_PROPS,
+    encode_file_names, encode_foam, encode_holiday_anchors, encode_option_lists, encode_recipes,
+    encode_scenery, encode_wipe_params, encode_wipe_rows, FileNames, Scenery, TAG_DEFAULT_PALETTE,
+    TAG_FILE_NAMES, TAG_FOAM, TAG_GRAY_RAMP, TAG_HOLIDAY_RECTS, TAG_OPTION_LISTS, TAG_PROPS,
     TAG_RECIPE_POOL, TAG_SCENE_WIPE_IDS, TAG_SCENERY, TAG_STING_SOUND, TAG_TRANSITION_MATRIX,
     TAG_WAVE_FRAME_TRACKS, TAG_WAVE_ZONES, TAG_WIPE_PARAMS, TAG_WIPE_ROWS,
 };
@@ -900,38 +905,6 @@ pub const DEFAULT_WAVE_TRACKS: WaveFrameTracks = WaveFrameTracks {
     ],
 };
 
-/// Shipped default colors, matching the default palette table.
-pub const DEFAULT_PALETTE: [[u8; 3]; 16] = [
-    [0, 0, 0],
-    [0, 0, 128],
-    [0, 128, 0],
-    [0, 128, 128],
-    [128, 0, 0],
-    [128, 0, 128],
-    [128, 64, 0],
-    [192, 192, 192],
-    [128, 128, 128],
-    [0, 0, 255],
-    [0, 255, 0],
-    [0, 255, 255],
-    [255, 0, 0],
-    [255, 0, 255],
-    [255, 255, 0],
-    [255, 255, 255],
-];
-
-/// Sound id the runtime plays when a special record starts.
-pub const DEFAULT_STING_SOUND: u8 = 25;
-
-/// Shipped default gray ramp: 64 shade bytes from 0x00 up to 0xff.
-pub const DEFAULT_GRAY_RAMP: [u8; 64] = [
-    0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c,
-    0x40, 0x44, 0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60, 0x64, 0x68, 0x6c, 0x70, 0x74, 0x78, 0x7c,
-    0x80, 0x84, 0x88, 0x8c, 0x90, 0x94, 0x98, 0x9c, 0xa0, 0xa4, 0xa8, 0xac, 0xb0, 0xb4, 0xb8, 0xbc,
-    0xc0, 0xc4, 0xc8, 0xcc, 0xd0, 0xd4, 0xd8, 0xdc, 0xe0, 0xe4, 0xe8, 0xec, 0xf0, 0xf4, 0xf8, 0xff,
-];
-
-
 /// Scene props per layout variant (id, rect, shared-frame base, counter).
 pub const DEFAULT_PROPS: [&[PropDef]; 2] = [
     &[
@@ -986,12 +959,34 @@ pub const DEFAULT_SCENERY_OPS: [SceneryOp; 14] = [
     SceneryOp { variant: SCENERY_VARIANT_ANY, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_DRAW, id: 0x0E, gate_kind: SCENERY_GATE_FULL, flags: 0, dx: 0x18D, dy: 0x117, w: 0x68, h: 0x26 },
 ];
 
+/// Foam band anchor per layout variant (scene-relative).
+pub const DEFAULT_FOAM: [(i32, i32); 2] = [(0x201, 0x10A), (0x212, 0x119)];
+/// Big-wave (type 0) spawn region and its two avoided scenery rects.
+pub const DEFAULT_WAVE_TYPE0: SpawnRegion = SpawnRegion { base_x: 0, base_y: 0xD6, jitter_x: 0x280, jitter_y: 0x23 };
+pub const DEFAULT_WAVE_TYPE0_ANCHORS: [WaveZone; 2] = [
+    WaveZone { dx: 0x1BB, dy: 0x94, w: 0x16, h: 0x91 },
+    WaveZone { dx: 0x16E, dy: 0x7A, w: 0x94, h: 0x45 },
+];
+/// Spawn regions for wave kinds 1..=3.
+pub const DEFAULT_WAVE_KINDS: [SpawnRegion; 3] = [
+    SpawnRegion { base_x: -10, base_y: 0xF9, jitter_x: 0x28A, jitter_y: 0x28 },
+    SpawnRegion { base_x: -40, base_y: 0x121, jitter_x: 0x2A8, jitter_y: 0x5D },
+    SpawnRegion { base_x: -70, base_y: 0x17E, jitter_x: 0x2C6, jitter_y: 0x8E },
+];
+/// Sky-drifter pre-spawn region, per-tick spawn parameters, and the
+/// off-screen edge offset; `drifter_pass.base_x` is unused.
+pub const DEFAULT_DRIFTER_INIT: SpawnRegion = SpawnRegion { base_x: 0, base_y: 1, jitter_x: 0x280, jitter_y: 0x8B };
+pub const DEFAULT_DRIFTER_PASS: SpawnRegion = SpawnRegion { base_x: 0, base_y: 1, jitter_x: 1000, jitter_y: 0x8B };
+pub const DEFAULT_DRIFTER_EDGE: i32 = 1000;
+/// Shared-frame index per drifter kind.
+pub const DEFAULT_DRIFTER_FRAMES: [u16; 3] = [0x0F, 0x10, 0x11];
+
 /// The default pack's content tables: the pinned `ATBL` wire image, decoded.
-/// It carries every shipped section except the gag registry (derived by the
-/// runtime from the pack's `.ADS` records) and the backdrop movie role
-/// section (resolved from the pack's load manifest). The `DEFAULT_*`
-/// constants are the readable source of truth; the tests prove they encode
-/// to this exact blob, so a stale pin fails the suite, not the runtime.
+/// It carries only the authored sections; the gag registry, backdrop movie
+/// roles, and every generated section (see the crate docs) are filled in by
+/// the runtime. The `DEFAULT_*` constants are the readable source of truth;
+/// the tests prove they encode to this exact blob, so a stale pin fails the
+/// suite, not the runtime.
 pub fn tables() -> Tables {
     Tables::parse(include_bytes!("../testdata/default-tables.atbl")).unwrap_or_default()
 }
@@ -1000,29 +995,14 @@ pub fn tables() -> Tables {
 fn tables_from_constants() -> Tables {
     let mut tables = Tables::default();
     tables.set_section(TAG_RECIPE_POOL, encode_recipes(&DEFAULT_RECIPES));
-    tables.set_section(
-        TAG_TRANSITION_MATRIX,
-        encode_transition(&DEFAULT_TRANSITION),
-    );
     tables.set_section(TAG_OPTION_LISTS, encode_option_lists(&DEFAULT_OPTION_LISTS));
     tables.set_section(TAG_WIPE_PARAMS, encode_wipe_params(&DEFAULT_WIPE_PARAMS));
     tables.set_section(TAG_WIPE_ROWS, encode_wipe_rows(&DEFAULT_WIPE_ROWS));
     tables.set_section(
-        TAG_SCENE_WIPE_IDS,
-        encode_scene_wipes(&DEFAULT_SCENE_WIPES),
-    );
-    tables.set_section(
         TAG_HOLIDAY_RECTS,
         encode_holiday_anchors(&DEFAULT_HOLIDAY_ANCHORS),
     );
-    tables.set_section(
-        TAG_WAVE_FRAME_TRACKS,
-        encode_wave_tracks(&DEFAULT_WAVE_TRACKS),
-    );
-    tables.set_section(TAG_DEFAULT_PALETTE, encode_default_palette(&DEFAULT_PALETTE));
-    tables.set_section(TAG_STING_SOUND, encode_sting_sound(DEFAULT_STING_SOUND));
-    tables.set_section(TAG_PROPS, encode_props(&DEFAULT_PROPS));
-    tables.set_section(TAG_WAVE_ZONES, encode_wave_zones(&DEFAULT_WAVE_ZONES));
+    tables.set_section(TAG_FOAM, encode_foam(&DEFAULT_FOAM));
     tables.set_section(
         TAG_SCENERY,
         encode_scenery(&Scenery {
@@ -1031,7 +1011,6 @@ fn tables_from_constants() -> Tables {
             ops: DEFAULT_SCENERY_OPS.to_vec(),
         }),
     );
-    tables.set_section(TAG_GRAY_RAMP, encode_gray_ramp(&DEFAULT_GRAY_RAMP));
     let names = FileNames {
         palette: Some(String::from("JOHNCAST.PAL")),
         intro: Some(String::from("INTRO.SCR")),
@@ -1061,19 +1040,17 @@ mod tests {
     }
 
     #[test]
-    fn ships_every_shipped_section_except_the_gag_registry() {
+    fn ships_only_the_authored_sections() {
         let tables = tables();
         assert_eq!(tables.section(TAG_RECIPE_POOL).unwrap().len(), 80 * 17);
-        assert_eq!(tables.section(TAG_TRANSITION_MATRIX).unwrap().len(), 72);
-        assert_eq!(tables.section(TAG_WIPE_PARAMS).unwrap().len(), 35 * 3);
-        assert_eq!(tables.section(TAG_SCENE_WIPE_IDS).unwrap().len(), 12);
         assert!(tables.section(TAG_OPTION_LISTS).unwrap().len() > 2);
+        assert_eq!(tables.section(TAG_WIPE_PARAMS).unwrap().len(), 35 * 3);
         assert!(tables.section(TAG_WIPE_ROWS).unwrap().len() > 2);
-        assert!(tables.section(antics_assets::tables::TAG_BACKGROUND_MOVIES).is_none());
         assert_eq!(tables.section(TAG_HOLIDAY_RECTS).unwrap().len(), 4 * 10);
-        assert_eq!(tables.section(TAG_DEFAULT_PALETTE).unwrap().len(), 16 * 3);
-        assert_eq!(tables.section(TAG_GRAY_RAMP).unwrap().len(), 64);
-        assert_eq!(tables.section(TAG_WAVE_FRAME_TRACKS).unwrap().len(), 24);
+        assert_eq!(tables.section(TAG_FOAM).unwrap().len(), 16);
+        let scenery = antics_assets::tables::parse_scenery(tables.section(TAG_SCENERY).unwrap())
+            .unwrap();
+        assert_eq!(scenery.ops.len(), 14);
         let names =
             antics_assets::tables::parse_file_names(tables.section(TAG_FILE_NAMES).unwrap())
                 .unwrap();
@@ -1084,5 +1061,21 @@ mod tests {
         assert_eq!(names.foam.as_deref(), Some("MRAFT.BMP"));
         assert_eq!(names.holiday.as_deref(), Some("HOLIDAY.BMP"));
         assert_eq!(names.clouds.as_deref(), Some("CLOUDS.BMP"));
+        for tag in [
+            antics_assets::tables::TAG_BACKGROUND_MOVIES,
+            TAG_TRANSITION_MATRIX,
+            TAG_SCENE_WIPE_IDS,
+            TAG_WAVE_FRAME_TRACKS,
+            TAG_DEFAULT_PALETTE,
+            TAG_GRAY_RAMP,
+            TAG_STING_SOUND,
+            TAG_PROPS,
+            TAG_WAVE_ZONES,
+        ] {
+            assert!(
+                tables.section(tag).is_none(),
+                "generated section must not ship in the blob"
+            );
+        }
     }
 }

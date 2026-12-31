@@ -41,6 +41,7 @@ pub const TAG_STING_SOUND: [u8; 4] = *b"STIN";
 pub const TAG_PROPS: [u8; 4] = *b"PROP";
 pub const TAG_WAVE_ZONES: [u8; 4] = *b"WZON";
 pub const TAG_SCENERY: [u8; 4] = *b"SCNY";
+pub const TAG_FOAM: [u8; 4] = *b"FOAM";
 
 /// One tagged payload inside a table container.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,28 +278,79 @@ fn read_u16(data: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes([lo, hi]))
 }
 
+/// The scene transition option index per ordered pair: zero on the
+/// diagonal, then a running rank over the off-diagonal cells. Used when
+/// a blob omits the transition matrix section.
+fn generated_transition() -> [[u16; SCENE_COUNT]; SCENE_COUNT] {
+    let mut matrix = [[0u16; SCENE_COUNT]; SCENE_COUNT];
+    let mut rank = 0u16;
+    for from in 0..SCENE_COUNT {
+        for to in 0..SCENE_COUNT {
+            if from != to {
+                rank += 1;
+                matrix[from][to] = rank;
+            }
+        }
+    }
+    matrix
+}
+
+/// Pairs the pure row-table selector wipes (all-zero params, wipe id
+/// non-zero) to scenes in ascending id order: six pairs, each pair's
+/// lower id incoming and upper id stable. Used when a blob omits the
+/// scene wipe ids section.
+fn generated_scene_wipes(params: &[WipeParam]) -> Option<[SceneWipeIds; SCENE_COUNT]> {
+    let mut selectors = [0usize; 2 * SCENE_COUNT];
+    let mut count = 0usize;
+    for (id, param) in params.iter().enumerate() {
+        if id != 0 && param.target_band == 0 && param.post_band == 0 && param.next_scene == 0 {
+            if count == selectors.len() {
+                return None;
+            }
+            selectors[count] = id;
+            count += 1;
+        }
+    }
+    if count != selectors.len() {
+        return None;
+    }
+    let mut wipes = [SceneWipeIds::default(); SCENE_COUNT];
+    for (scene, ids) in wipes.iter_mut().enumerate() {
+        *ids = SceneWipeIds {
+            transition: selectors[2 * scene] as u8,
+            stable: selectors[2 * scene + 1] as u8,
+        };
+    }
+    Some(wipes)
+}
+
 impl ScheduleTables {
     /// Validates section sizes and cross-references; any mismatch is an
-    /// `InvalidTables` error.
+    /// `InvalidTables` error. A blob that omits the transition matrix or
+    /// the scene wipe ids gets them generated from format structure
+    /// (pair ranking; selector wipe pairs) instead.
     pub fn from_tables(tables: &Tables) -> Result<Self, Error> {
         let recipes = parse_recipes(
             tables
                 .section(TAG_RECIPE_POOL)
                 .ok_or(Error::InvalidTables)?,
         )?;
-        let transition_bytes = tables
-            .section(TAG_TRANSITION_MATRIX)
-            .ok_or(Error::InvalidTables)?;
-        if transition_bytes.len() != SCENE_COUNT * SCENE_COUNT * 2 {
-            return Err(Error::InvalidTables);
-        }
-        let mut transition = [[0u16; SCENE_COUNT]; SCENE_COUNT];
-        for (row, cells) in transition.iter_mut().enumerate() {
-            for (column, cell) in cells.iter_mut().enumerate() {
-                *cell = read_u16(transition_bytes, (row * SCENE_COUNT + column) * 2)
-                    .ok_or(Error::InvalidTables)?;
+        let transition = match tables.section(TAG_TRANSITION_MATRIX) {
+            Some(transition_bytes) => {
+                if transition_bytes.len() != SCENE_COUNT * SCENE_COUNT * 2 {
+                    return Err(Error::InvalidTables);
+                }
+                let mut transition = [[0u16; SCENE_COUNT]; SCENE_COUNT];
+                for (row, cells) in transition.iter_mut().enumerate() {
+                    for (column, cell) in cells.iter_mut().enumerate() {
+                        *cell = read_u16(transition_bytes, (row * SCENE_COUNT + column) * 2)
+                            .ok_or(Error::InvalidTables)?;
+                    }
+                }
+                transition
             }
-        }
+            None => generated_transition(),
+        };
         let option_lists = parse_option_lists(
             tables
                 .section(TAG_OPTION_LISTS)
@@ -318,11 +370,10 @@ impl ScheduleTables {
         )?;
         let wipe_rows =
             parse_wipe_rows(tables.section(TAG_WIPE_ROWS).ok_or(Error::InvalidTables)?)?;
-        let scene_wipes = parse_scene_wipes(
-            tables
-                .section(TAG_SCENE_WIPE_IDS)
-                .ok_or(Error::InvalidTables)?,
-        )?;
+        let scene_wipes = match tables.section(TAG_SCENE_WIPE_IDS) {
+            Some(section) => parse_scene_wipes(section)?,
+            None => generated_scene_wipes(&wipe_params).ok_or(Error::InvalidTables)?,
+        };
         Ok(Self {
             recipes,
             transition,
@@ -418,7 +469,9 @@ fn parse_option_lists(section: &[u8]) -> Result<Vec<Vec<u16>>, Error> {
     Ok(lists)
 }
 
-fn parse_wipe_params(section: &[u8]) -> Result<Vec<WipeParam>, Error> {
+/// Decodes the wipe-params section: one (target band, post band, next
+/// scene) triple per wipe id.
+pub fn parse_wipe_params(section: &[u8]) -> Result<Vec<WipeParam>, Error> {
     if section.len() != WIPE_ID_COUNT * 3 {
         return Err(Error::InvalidTables);
     }
@@ -1023,11 +1076,78 @@ pub fn parse_scenery(section: &[u8]) -> Result<Scenery, Error> {
     })
 }
 
+/// A random spawn region: base top-left plus x/y jitter range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpawnRegion {
+    pub base_x: i32,
+    pub base_y: i32,
+    pub jitter_x: i32,
+    pub jitter_y: i32,
+}
+
+/// Drifter spawn mechanics: pre-spawn region, per-tick parameters, the
+/// off-screen edge offset, and the shared-frame ids of the drifter kinds.
+/// The per-tick x base follows the wind using `edge`, so `pass.base_x` is
+/// unused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrifterSpawn {
+    pub init: SpawnRegion,
+    pub pass: SpawnRegion,
+    pub edge: i32,
+    /// Shared-frame index per drifter kind.
+    pub frames: [u16; 3],
+}
+
+/// Spawn mechanics: wave spawn regions (engine constants) plus, when the
+/// shared bitmap's frame structure resolves, the drifter spawn data.
+/// Generated at init; never wire-decoded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpawnLayout {
+    /// Big-wave (type 0) spawn region.
+    pub wave_type0: SpawnRegion,
+    /// The two scenery rects the big-wave spawn avoids; they mirror the
+    /// trunk and boat draws in the scenery program, so a pack that moves
+    /// those draws should move these anchors to match.
+    pub wave_type0_anchors: [WaveZone; 2],
+    /// Spawn regions for wave kinds 1..=3.
+    pub wave_kinds: [SpawnRegion; 3],
+    /// Drifter mechanics; absent when the frame structure does not
+    /// resolve, which turns drifters off without affecting waves.
+    pub drifter: Option<DrifterSpawn>,
+}
+
+/// Encodes the foam section: one (dx, dy) anchor pair per layout
+/// variant. Foam placement is authored pack content — shore positions
+/// on this pack's artwork — so packs without shore art omit the section
+/// and run without foam.
+pub fn encode_foam(anchors: &[(i32, i32); 2]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    for &(dx, dy) in anchors {
+        out.extend_from_slice(&dx.to_le_bytes());
+        out.extend_from_slice(&dy.to_le_bytes());
+    }
+    out
+}
+
+/// Decodes the foam section: exactly one (dx, dy) anchor pair per
+/// layout variant.
+pub fn parse_foam(section: &[u8]) -> Result<[(i32, i32); 2], Error> {
+    if section.len() != 16 {
+        return Err(Error::InvalidTables);
+    }
+    let word = |at: usize| {
+        i32::from_le_bytes([section[at], section[at + 1], section[at + 2], section[at + 3]])
+    };
+    Ok([(word(0), word(4)), (word(8), word(12))])
+}
+
 /// Ambient content tables decoded from the resource pack.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AmbientTables {
     pub holiday: HolidayAnchors,
     pub wave_tracks: WaveFrameTracks,
+    pub spawn: SpawnLayout,
+    pub foam: Option<[(i32, i32); 2]>,
     /// Props per layout variant; a pack with a single variant reuses its
     /// first entry for every layout.
     pub props: Vec<Vec<PropDef>>,
@@ -1127,38 +1247,57 @@ fn parse_wave_tracks(section: &[u8]) -> Result<WaveFrameTracks, Error> {
     Ok(WaveFrameTracks { rows })
 }
 
+/// Row values substituted for generatable ambient sections a blob omits.
+/// An explicit section always wins over a provided default.
+#[derive(Clone, Debug, Default)]
+pub struct AmbientDefaults {
+    pub wave_tracks: Option<WaveFrameTracks>,
+    pub props: Option<Vec<Vec<PropDef>>>,
+    pub wave_zones: Option<Vec<Vec<WaveZone>>>,
+    /// Spawn mechanics (zeroed regions when the loader provides none).
+    pub spawn: SpawnLayout,
+}
+
 impl AmbientTables {
-    /// Decodes the holiday-anchor and wave-track sections; a missing or
-    /// malformed section is an error.
-    pub fn from_tables(tables: &Tables) -> Result<Self, Error> {
+    /// Decodes the holiday-anchor and foam sections (absent foam = no
+    /// foam; both present-yet-malformed = `InvalidTables`) and the
+    /// generatable sections, substituting `defaults` for any section the
+    /// blob omits; a missing default for the wave tracks is an error, and
+    /// props/zones fall back to feature-off when neither the blob nor the
+    /// defaults supply them. Spawn has no wire section: it always comes
+    /// from `defaults`.
+    pub fn from_tables(tables: &Tables, defaults: AmbientDefaults) -> Result<Self, Error> {
         let holiday = parse_holiday_anchors(
             tables
                 .section(TAG_HOLIDAY_RECTS)
                 .ok_or(Error::InvalidTables)?,
         )?;
-        let wave_tracks = parse_wave_tracks(
-            tables
-                .section(TAG_WAVE_FRAME_TRACKS)
-                .ok_or(Error::InvalidTables)?,
-        )?;
-        // Props, wave zones and the scenery program are optional detail;
-        // a pack that omits them gets that feature turned off, but a
-        // present-yet-malformed section is an error.
+        let wave_tracks = match tables.section(TAG_WAVE_FRAME_TRACKS) {
+            Some(section) => parse_wave_tracks(section)?,
+            None => defaults.wave_tracks.ok_or(Error::InvalidTables)?,
+        };
         let props = match tables.section(TAG_PROPS) {
             Some(section) => parse_props(section)?,
-            None => Vec::new(),
+            None => defaults.props.unwrap_or_default(),
         };
         let wave_zones = match tables.section(TAG_WAVE_ZONES) {
             Some(section) => parse_wave_zones(section)?,
-            None => Vec::new(),
+            None => defaults.wave_zones.unwrap_or_default(),
         };
         let scenery = match tables.section(TAG_SCENERY) {
             Some(section) => Some(parse_scenery(section)?),
             None => None,
         };
+        let foam = match tables.section(TAG_FOAM) {
+            Some(section) => Some(parse_foam(section)?),
+            None => None,
+        };
+        let spawn = defaults.spawn;
         Ok(Self {
             holiday,
             wave_tracks,
+            spawn,
+            foam,
             props,
             wave_zones,
             scenery,
@@ -1421,6 +1560,16 @@ mod tests {
         let mut bad_variant = encoded.clone();
         bad_variant[21] = 3;
         assert_eq!(parse_scenery(&bad_variant), Err(Error::InvalidTables));
+    }
+
+    #[test]
+    fn foam_round_trip_and_reject_malformed_sections() {
+        let anchors = [(0x201, 0x10A), (0x212, 0x119)];
+        let encoded = encode_foam(&anchors);
+        assert_eq!(encoded.len(), 16);
+        assert_eq!(parse_foam(&encoded), Ok(anchors));
+        assert_eq!(parse_foam(&encoded[..15]), Err(Error::InvalidTables));
+        assert_eq!(parse_foam(&[0; 4]), Err(Error::InvalidTables));
     }
 
     #[test]

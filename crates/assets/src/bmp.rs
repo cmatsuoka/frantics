@@ -5,7 +5,6 @@
 //! N sub-images concatenated in `INF:` order; the optional `VGA:` child
 //! overlays a separately encoded plane of the identical packed size.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::chunk::{self, Chunk};
@@ -35,82 +34,111 @@ impl BitmapSet {
     /// Parse a `.BMP` payload: validate the container and `INF:` layout,
     /// decode `BIN:` (and `VGA:` when present) into per-pixel indices.
     pub fn parse(payload: &[u8]) -> Result<Self, Error> {
-        let chunks = chunk::parse(payload)?;
-        let bmp = chunk::find(&chunks, b"BMP:").ok_or(Error::InvalidFormat)?;
-        if !bmp.container {
+        let (tag, container, children, _) = chunk::split(payload)?;
+        if &tag != b"BMP:" || !container {
             return Err(Error::InvalidFormat);
         }
-        let children = bmp.children()?;
-        let (inf, bin) = match (children.first(), children.get(1)) {
-            (Some(inf), Some(bin)) if &inf.tag == b"INF:" => (inf, bin),
-            _ => return Err(Error::InvalidFormat),
-        };
-        if inf.container || bin.container || &bin.tag != b"BIN:" {
+        let (tag, container, inf, used) = chunk::split(children)?;
+        if &tag != b"INF:" || container {
             return Err(Error::InvalidFormat);
         }
-        if inf.data.len() < 2 {
-            return Err(Error::Truncated);
-        }
-        let count = u16::from_le_bytes([inf.data[0], inf.data[1]]) as usize;
-        if inf.data.len() != 2 + 4 * count {
+        let dims = inf_dims(inf)?;
+        let rest = &children[used..];
+        let (tag, container, bin, used) = chunk::split(rest)?;
+        if &tag != b"BIN:" || container {
             return Err(Error::InvalidFormat);
         }
-        let mut widths = vec![0u16; count];
-        let mut heights = vec![0u16; count];
-        for i in 0..count {
-            widths[i] = u16::from_le_bytes([inf.data[2 + 2 * i], inf.data[3 + 2 * i]]);
-            heights[i] = u16::from_le_bytes([
-                inf.data[2 + 2 * count + 2 * i],
-                inf.data[3 + 2 * count + 2 * i],
-            ]);
-        }
-        // Frames pack two 4-bpp pixels per byte; odd widths would have no
-        // valid row layout.
-        for (&width, &height) in widths.iter().zip(heights.iter()) {
-            if width == 0 || width % 2 != 0 || height == 0 {
+        let rest = &rest[used..];
+        let overlay = if rest.is_empty() {
+            None
+        } else {
+            let (tag, container, plane, used) = chunk::split(rest)?;
+            if &tag != b"VGA:" || container || used != rest.len() {
                 return Err(Error::InvalidFormat);
             }
+            Some(plane)
+        };
+        let mut expected = 0usize;
+        for &(width, height) in &dims {
+            expected = expected
+                .checked_add(width as usize / 2 * height as usize)
+                .ok_or(Error::OutOfRange)?;
         }
-        let expected = total_packed_bytes(&widths, &heights)?;
-        let decoded = lzw::decode_stream(&bin.data)?;
+        let decoded = lzw::decode_stream(bin)?;
         if decoded.len() != expected {
             return Err(Error::InvalidFormat);
         }
-        let mut frames = Vec::with_capacity(count);
+        let mut frames = Vec::with_capacity(dims.len());
         let mut offset = 0usize;
-        for i in 0..count {
-            let span = widths[i] as usize / 2 * heights[i] as usize;
+        for &(width, height) in &dims {
+            let span = width as usize / 2 * height as usize;
             frames.push(Frame {
-                width: widths[i],
-                height: heights[i],
+                width,
+                height,
                 pixels: expand_nibbles(&decoded[offset..offset + span]),
             });
             offset += span;
         }
-        let mut overlay = None;
-        if children.len() > 2 {
-            // The `VGA:` plane decodes to the same packed length as `BIN:`.
-            if children.len() > 3 || &children[2].tag != b"VGA:" || children[2].container {
-                return Err(Error::InvalidFormat);
+        let overlay = match overlay {
+            Some(plane) => {
+                // The `VGA:` plane decodes to the same packed length as
+                // `BIN:`.
+                let decoded = lzw::decode_stream(plane)?;
+                if decoded.len() != expected {
+                    return Err(Error::InvalidFormat);
+                }
+                Some(decoded)
             }
-            let plane = lzw::decode_stream(&children[2].data)?;
-            if plane.len() != expected {
-                return Err(Error::InvalidFormat);
-            }
-            overlay = Some(plane);
-        }
+            None => None,
+        };
         Ok(Self { frames, overlay })
     }
 }
 
-fn total_packed_bytes(widths: &[u16], heights: &[u16]) -> Result<usize, Error> {
-    let mut total = 0usize;
-    for i in 0..widths.len() {
-        total = total
-            .checked_add(widths[i] as usize / 2 * heights[i] as usize)
-            .ok_or(Error::OutOfRange)?;
+/// Validates an `INF:` payload and returns the frame dimensions in
+/// `INF:` order.
+fn inf_dims(inf: &[u8]) -> Result<Vec<(u16, u16)>, Error> {
+    if inf.len() < 2 {
+        return Err(Error::Truncated);
     }
-    Ok(total)
+    let count = u16::from_le_bytes([inf[0], inf[1]]) as usize;
+    if inf.len() != 2 + 4 * count {
+        return Err(Error::InvalidFormat);
+    }
+    let (widths, heights) = inf[2..].split_at(2 * count);
+    let mut dims = Vec::with_capacity(count);
+    for (width, height) in widths.chunks_exact(2).zip(heights.chunks_exact(2)) {
+        let width = u16::from_le_bytes([width[0], width[1]]);
+        let height = u16::from_le_bytes([height[0], height[1]]);
+        // Frames pack two 4-bpp pixels per byte; odd widths would have no
+        // valid row layout.
+        if width == 0 || width % 2 != 0 || height == 0 {
+            return Err(Error::InvalidFormat);
+        }
+        dims.push((width, height));
+    }
+    Ok(dims)
+}
+
+/// Reads only the frame dimensions of a `.BMP` payload, without decoding
+/// pixel data. Uses the same [`chunk::split`] framing and [`inf_dims`]
+/// validation as the loader; it just stops after the `BIN:` sibling
+/// instead of continuing into the overlay plane.
+pub fn frame_dims(payload: &[u8]) -> Result<Vec<(u16, u16)>, Error> {
+    let (tag, container, children, _) = chunk::split(payload)?;
+    if &tag != b"BMP:" || !container {
+        return Err(Error::InvalidFormat);
+    }
+    let (tag, container, inf, used) = chunk::split(children)?;
+    if &tag != b"INF:" || container {
+        return Err(Error::InvalidFormat);
+    }
+    let dims = inf_dims(inf)?;
+    let (tag, container, _, _) = chunk::split(&children[used..])?;
+    if &tag != b"BIN:" || container {
+        return Err(Error::InvalidFormat);
+    }
+    Ok(dims)
 }
 
 fn expand_nibbles(packed: &[u8]) -> Vec<u8> {
@@ -126,4 +154,42 @@ fn expand_nibbles(packed: &[u8]) -> Vec<u8> {
 /// Parse a `.BMP` payload's top-level chunk list (helper for editors).
 pub fn chunks_of(payload: &[u8]) -> Result<Vec<Chunk>, Error> {
     chunk::parse(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn corpus_payload(name: &str) -> Vec<u8> {
+        let map = crate::corpus::read("RESOURCE.MAP");
+        let data = crate::corpus::read("RESOURCE.001");
+        let archive = crate::archive::Archive::parse(&map, &data).unwrap();
+        archive.get(name).unwrap().payload.clone()
+    }
+
+    #[test]
+    fn frame_dims_matches_the_full_parse() {
+        for name in ["BACKGRND.BMP", "JOHNWALK.BMP", "HOLIDAY.BMP", "MRAFT.BMP"] {
+            let payload = corpus_payload(name);
+            let fast = frame_dims(&payload).unwrap();
+            let full = BitmapSet::parse(&payload).unwrap();
+            let slow: Vec<(u16, u16)> = full
+                .frames
+                .iter()
+                .map(|frame| (frame.width, frame.height))
+                .collect();
+            assert_eq!(fast, slow, "dims mismatch for {name}");
+        }
+    }
+
+    #[test]
+    fn frame_dims_rejects_malformed_payloads() {
+        assert_eq!(frame_dims(&[]), Err(Error::Truncated));
+        assert_eq!(frame_dims(b"XXXX\x00\x00\x00\x00"), Err(Error::InvalidFormat));
+        assert_eq!(
+            frame_dims(b"BMP:\x00\x00\x00\x00"),
+            Err(Error::InvalidFormat),
+            "a non-container BMP is rejected"
+        );
+    }
 }
