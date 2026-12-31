@@ -15,6 +15,7 @@ pub mod dirty;
 pub mod error;
 pub mod framebuffer;
 pub mod host;
+pub mod names;
 pub mod palette;
 pub mod password;
 pub mod render;

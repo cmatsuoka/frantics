@@ -484,8 +484,9 @@ impl Runtime {
             Some(tables) => tables.clone(),
             None => return Err(Error::InvalidTables),
         };
+        let names = crate::names::resolve(&tables, source)?;
         self.scheduler = Scheduler::new(&tables)?;
-        self.ambient = Ambient::new(AmbientTables::from_tables(&tables)?);
+        self.ambient = Ambient::new(AmbientTables::from_tables(&tables)?, names.clone());
         self.gag_registry = GagRegistry::from_tables_or_derive(&tables, source)?;
         if self.scheduler.tables().recipes().iter().any(|recipe| {
             recipe.type_id != 0x00
@@ -505,8 +506,8 @@ impl Runtime {
                 }
             }
         }
-        self.framebuffer.palette = resource::load_palette(source, "JOHNCAST.PAL")?;
-        let intro = resource::load_scene(source, "INTRO.SCR")?;
+        self.framebuffer.palette = resource::load_palette(source, &names.palette)?;
+        let intro = resource::load_scene(source, &names.intro)?;
         scene::compose_backdrop(&mut self.render, &mut self.framebuffer, &intro)?;
         self.render
             .flush(&render::DEFAULT_FLUSH_ORDER, &mut self.framebuffer);
@@ -524,7 +525,7 @@ impl Runtime {
             &mut self.framebuffer,
             &mut self.master,
         )?;
-        self.wipe_objects = Some(resource::load_bitmap(source, "JOHNWALK.BMP")?);
+        self.wipe_objects = Some(resource::load_bitmap(source, &names.walk_objects)?);
         Ok(())
     }
 
@@ -1072,7 +1073,23 @@ mod tests {
             date: Date::new(2026, 12, 20),
             hm: Hm::new(14, 45),
         };
-        let source = TestSource(&archive);
+        struct NoManifestSource<'a>(&'a Archive);
+        impl AssetSource for NoManifestSource<'_> {
+            fn load(&self, name: &str) -> Option<&[u8]> {
+                if name.eq_ignore_ascii_case(antics_assets::VIN_RECORD) {
+                    return None;
+                }
+                self.0.get(name).map(|record| record.payload.as_slice())
+            }
+            fn list(&self) -> Vec<String> {
+                self.0
+                    .records
+                    .iter()
+                    .map(|record| record.name.clone())
+                    .collect()
+            }
+        }
+        let manifest_free = NoManifestSource(&archive);
         let mut tables = antics_default_pack::tables();
         let mut movies = Vec::new();
         movies.push(5u8);
@@ -1091,8 +1108,9 @@ mod tests {
 
         let mut runtime = Runtime::new(shipped_settings()).unwrap();
         runtime.set_tables(tables);
-        runtime.init(&source, &wall).unwrap();
+        runtime.init(&manifest_free, &wall).unwrap();
         runtime.intro_hold_ms = 0;
+        let source = TestSource(&archive);
         runtime.tick(&source, &wall).unwrap();
         advance(&mut runtime, &source, &mut wall, 50);
         let layout = runtime.last_layout().expect("scene laid out");

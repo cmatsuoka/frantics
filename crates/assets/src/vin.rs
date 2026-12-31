@@ -6,6 +6,53 @@ use alloc::vec::Vec;
 
 use crate::Error;
 
+/// Manifest roles in the shipped line order: intro scene, session
+/// palette, wipe-objects bitmap, day backdrop pattern, night backdrop
+/// pattern, shared bitmap, clouds bitmap, holiday bitmap, gag pack
+/// pattern. An optional tenth line names the shore-foam bitmap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    pub intro: Vec<u8>,
+    pub palette: Vec<u8>,
+    pub walk_objects: Vec<u8>,
+    pub day: Vec<u8>,
+    pub night: Vec<u8>,
+    pub shared: Vec<u8>,
+    pub clouds: Vec<u8>,
+    pub holiday: Vec<u8>,
+    pub gag: Vec<u8>,
+    pub foam: Option<Vec<u8>>,
+}
+
+/// Parse the manifest payload into positional roles. A payload with fewer
+/// than nine lines or more than ten is [`Error::InvalidFormat`].
+pub fn manifest(payload: &[u8]) -> Result<Manifest, Error> {
+    let mut lines = parse(payload)?;
+    if lines.len() < 9 || lines.len() > 10 {
+        return Err(Error::InvalidFormat);
+    }
+    let foam = if lines.len() == 10 {
+        Some(lines[9].clone())
+    } else {
+        None
+    };
+    lines.truncate(9);
+    let mut rest = lines.into_iter();
+    let mut next = || rest.next().ok_or(Error::InvalidFormat);
+    Ok(Manifest {
+        intro: next()?,
+        palette: next()?,
+        walk_objects: next()?,
+        day: next()?,
+        night: next()?,
+        shared: next()?,
+        clouds: next()?,
+        holiday: next()?,
+        gag: next()?,
+        foam,
+    })
+}
+
 /// Parse the manifest payload into pattern lines. Every line (including
 /// the last) must be CRLF-terminated and non-empty, holding a lowercase
 /// ASCII filename pattern without CR/LF.
@@ -191,5 +238,39 @@ mod tests {
         assert!(matches(b"intro.scr", b"INTRO.SCR"));
         assert!(matches(b"OCEAN*.SCR", b"ocean02.scr"));
         assert!(matches(b"*.ads", b"Fishing.Ads"));
+    }
+
+    #[test]
+    fn manifest_maps_the_shipped_line_order() {
+        let payload = b"intro.scr\r\njohncast.pal\r\njohnwalk.bmp\r\nocean*.scr\r\nnight*.scr\r\nbackgrnd.bmp\r\nclouds.bmp\r\nholiday.bmp\r\n*.ads\r\n";
+        let parsed = manifest(payload).unwrap();
+        assert_eq!(parsed.intro, b"intro.scr");
+        assert_eq!(parsed.palette, b"johncast.pal");
+        assert_eq!(parsed.walk_objects, b"johnwalk.bmp");
+        assert_eq!(parsed.day, b"ocean*.scr");
+        assert_eq!(parsed.night, b"night*.scr");
+        assert_eq!(parsed.shared, b"backgrnd.bmp");
+        assert_eq!(parsed.clouds, b"clouds.bmp");
+        assert_eq!(parsed.holiday, b"holiday.bmp");
+        assert_eq!(parsed.gag, b"*.ads");
+        assert_eq!(parsed.foam, None);
+    }
+
+    #[test]
+    fn manifest_accepts_an_optional_foam_line() {
+        let payload = b"intro.scr\r\njohncast.pal\r\njohnwalk.bmp\r\nocean*.scr\r\nnight*.scr\r\nbackgrnd.bmp\r\nclouds.bmp\r\nholiday.bmp\r\n*.ads\r\nmraft.bmp\r\n";
+        let parsed = manifest(payload).unwrap();
+        assert_eq!(parsed.foam, Some(b"mraft.bmp".to_vec()));
+    }
+
+    #[test]
+    fn manifest_rejects_short_or_overlong_payloads() {
+        assert_eq!(
+            manifest(b"intro.scr\r\njohncast.pal\r\n"),
+            Err(Error::InvalidFormat)
+        );
+        let overlong = b"intro.scr\r\njohncast.pal\r\njohnwalk.bmp\r\nocean*.scr\r\nnight*.scr\r\nbackgrnd.bmp\r\nclouds.bmp\r\nholiday.bmp\r\n*.ads\r\nmraft.bmp\r\nextra.bmp\r\n";
+        assert_eq!(manifest(overlong), Err(Error::InvalidFormat));
+        assert_eq!(manifest(b"abc"), Err(Error::Truncated));
     }
 }

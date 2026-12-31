@@ -29,6 +29,8 @@ pub use error::Error;
 
 /// Well-known record name a pack uses to ship its content-table blob.
 pub const TABLES_RECORD: &str = "TABLES.ATBL";
+/// Record name of the pack's asset load manifest.
+pub const VIN_RECORD: &str = "FILES.VIN";
 
 #[cfg(test)]
 #[path = "../../../test-support/corpus.rs"]

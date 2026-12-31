@@ -11,15 +11,16 @@
 
 extern crate alloc;
 
+use alloc::string::String;
+
 use antics_assets::tables::{
-    encode_background_movies, encode_default_palette, encode_gray_ramp,
-    encode_holiday_anchors, encode_option_lists, encode_recipes, encode_scene_wipes,
-    encode_transition, encode_wave_tracks, encode_wipe_params, encode_wipe_rows,
-    BackgroundMovieNames, HolidayAnchor, Recipe, SceneWipeIds, Tables, WaveFrameTracks,
-    WipeEntry, WipeParam, SCENE_COUNT, WIPE_ID_COUNT, TAG_BACKGROUND_MOVIES,
-    TAG_DEFAULT_PALETTE, TAG_GRAY_RAMP, TAG_HOLIDAY_RECTS, TAG_OPTION_LISTS,
-    TAG_RECIPE_POOL, TAG_SCENE_WIPE_IDS, TAG_TRANSITION_MATRIX, TAG_WAVE_FRAME_TRACKS,
-    TAG_WIPE_PARAMS, TAG_WIPE_ROWS,
+    encode_default_palette, encode_file_names, encode_gray_ramp, encode_holiday_anchors,
+    encode_option_lists, encode_recipes, encode_scene_wipes, encode_transition,
+    encode_wave_tracks, encode_wipe_params, encode_wipe_rows, FileNames, HolidayAnchor, Recipe,
+    SceneWipeIds, Tables, WaveFrameTracks, WipeEntry, WipeParam, SCENE_COUNT, WIPE_ID_COUNT,
+    TAG_DEFAULT_PALETTE, TAG_FILE_NAMES, TAG_GRAY_RAMP, TAG_HOLIDAY_RECTS,
+    TAG_OPTION_LISTS, TAG_RECIPE_POOL, TAG_SCENE_WIPE_IDS, TAG_TRANSITION_MATRIX,
+    TAG_WAVE_FRAME_TRACKS, TAG_WIPE_PARAMS, TAG_WIPE_ROWS,
 };
 
 /// Shipped default playlist recipes: one selectable record per row. Every id
@@ -873,13 +874,6 @@ pub const DEFAULT_SCENE_WIPES: [SceneWipeIds; SCENE_COUNT] = [
     SceneWipeIds { stable: 34, transition: 33 },
 ];
 
-/// Shipped default backdrop movie names.
-pub const DEFAULT_BACKGROUND_MOVIES: BackgroundMovieNames = BackgroundMovieNames {
-    day: ["OCEAN00.SCR", "OCEAN01.SCR", "OCEAN02.SCR"],
-    night: "NIGHT.SCR",
-    intro: "INTRO.SCR",
-};
-
 /// Shipped default holiday anchors for ids 1..=4, in id order.
 pub const DEFAULT_HOLIDAY_ANCHORS: [HolidayAnchor; 4] = [
     HolidayAnchor { sprite: 0x0000, dx: 0x019b, dy: 0x012a, w: 40, h: 34 },
@@ -928,8 +922,10 @@ pub const DEFAULT_GRAY_RAMP: [u8; 64] = [
 
 
 /// Builds the default pack's content tables: every shipped section except
-/// the gag registry, which the runtime derives from the pack's `.ADS`
-/// records (or an injected `ADSR` section) instead.
+/// the gag registry (derived by the runtime from the pack's `.ADS` records)
+/// and the backdrop movie role section (resolved from the pack's load
+/// manifest). The file-names section supplies the engine's convention
+/// filenames, including the foam bitmap the shipped manifest omits.
 pub fn tables() -> Tables {
     let mut tables = Tables::default();
     tables.set_section(TAG_RECIPE_POOL, encode_recipes(&DEFAULT_RECIPES));
@@ -945,10 +941,6 @@ pub fn tables() -> Tables {
         encode_scene_wipes(&DEFAULT_SCENE_WIPES),
     );
     tables.set_section(
-        TAG_BACKGROUND_MOVIES,
-        encode_background_movies(&DEFAULT_BACKGROUND_MOVIES),
-    );
-    tables.set_section(
         TAG_HOLIDAY_RECTS,
         encode_holiday_anchors(&DEFAULT_HOLIDAY_ANCHORS),
     );
@@ -958,6 +950,19 @@ pub fn tables() -> Tables {
     );
     tables.set_section(TAG_DEFAULT_PALETTE, encode_default_palette(&DEFAULT_PALETTE));
     tables.set_section(TAG_GRAY_RAMP, encode_gray_ramp(&DEFAULT_GRAY_RAMP));
+    let names = FileNames {
+        palette: Some(String::from("JOHNCAST.PAL")),
+        intro: Some(String::from("INTRO.SCR")),
+        walk_objects: Some(String::from("JOHNWALK.BMP")),
+        shared: Some(String::from("BACKGRND.BMP")),
+        foam: Some(String::from("MRAFT.BMP")),
+        holiday: Some(String::from("HOLIDAY.BMP")),
+        clouds: Some(String::from("CLOUDS.BMP")),
+    };
+    tables.set_section(
+        TAG_FILE_NAMES,
+        encode_file_names(&names).expect("shipped names fit the u8 length prefix"),
+    );
     tables
 }
 
@@ -980,10 +985,20 @@ mod tests {
         assert_eq!(tables.section(TAG_SCENE_WIPE_IDS).unwrap().len(), 12);
         assert!(tables.section(TAG_OPTION_LISTS).unwrap().len() > 2);
         assert!(tables.section(TAG_WIPE_ROWS).unwrap().len() > 2);
+        assert!(tables.section(antics_assets::tables::TAG_BACKGROUND_MOVIES).is_none());
         assert_eq!(tables.section(TAG_HOLIDAY_RECTS).unwrap().len(), 4 * 10);
         assert_eq!(tables.section(TAG_DEFAULT_PALETTE).unwrap().len(), 16 * 3);
         assert_eq!(tables.section(TAG_GRAY_RAMP).unwrap().len(), 64);
         assert_eq!(tables.section(TAG_WAVE_FRAME_TRACKS).unwrap().len(), 24);
-        assert!(tables.section(TAG_BACKGROUND_MOVIES).unwrap().len() > 5);
+        let names =
+            antics_assets::tables::parse_file_names(tables.section(TAG_FILE_NAMES).unwrap())
+                .unwrap();
+        assert_eq!(names.palette.as_deref(), Some("JOHNCAST.PAL"));
+        assert_eq!(names.intro.as_deref(), Some("INTRO.SCR"));
+        assert_eq!(names.walk_objects.as_deref(), Some("JOHNWALK.BMP"));
+        assert_eq!(names.shared.as_deref(), Some("BACKGRND.BMP"));
+        assert_eq!(names.foam.as_deref(), Some("MRAFT.BMP"));
+        assert_eq!(names.holiday.as_deref(), Some("HOLIDAY.BMP"));
+        assert_eq!(names.clouds.as_deref(), Some("CLOUDS.BMP"));
     }
 }

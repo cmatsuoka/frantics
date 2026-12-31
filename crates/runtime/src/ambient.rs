@@ -10,6 +10,7 @@ use crate::dirty::Rect;
 use crate::error::Error;
 use crate::framebuffer::Framebuffer;
 use crate::host::AssetSource;
+use crate::names::SceneNames;
 use crate::render::{
     blit_sprite, fill_rect, BlitFlags, BufferId, Clip, DrawOp, Render, SourceImage, MODE_PRESENT,
 };
@@ -17,11 +18,6 @@ use crate::rng::Rng;
 use crate::settings::Settings;
 use crate::time::Master;
 use antics_assets::tables::AmbientTables;
-
-/// Names of the bitmap sets the ambient passes draw from.
-pub const SHARED_BITMAP_NAME: &str = "BACKGRND.BMP";
-pub const FOAM_BITMAP_NAME: &str = "MRAFT.BMP";
-pub const HOLIDAY_BITMAP_NAME: &str = "HOLIDAY.BMP";
 
 pub const WAVE_SLOTS: usize = 30;
 pub const DRIFTER_SLOTS: usize = 15;
@@ -72,18 +68,29 @@ impl Default for SceneModes {
 #[derive(Clone, Debug)]
 pub struct AmbientAssets {
     pub shared: BitmapSet,
-    pub foam: BitmapSet,
+    pub foam: Option<BitmapSet>,
     pub holiday: Option<BitmapSet>,
 }
 
 impl AmbientAssets {
-    /// Loads the shared and foam sets; the holiday set is loaded only
-    /// when a holiday is active, and its absence is tolerated.
-    pub fn load(source: &dyn AssetSource, holiday_active: bool) -> Result<Self, Error> {
-        let shared = crate::resource::load_bitmap(source, SHARED_BITMAP_NAME)?;
-        let foam = crate::resource::load_bitmap(source, FOAM_BITMAP_NAME)?;
+    /// Loads the shared and foam sets; the foam set is absent when the pack
+    /// declares no foam bitmap, and the holiday set is loaded only when a
+    /// holiday is active, its absence tolerated.
+    pub fn load(
+        source: &dyn AssetSource,
+        names: &SceneNames,
+        holiday_active: bool,
+    ) -> Result<Self, Error> {
+        let shared = crate::resource::load_bitmap(source, &names.shared)?;
+        let foam = match &names.foam {
+            Some(name) => Some(crate::resource::load_bitmap(source, name)?),
+            None => None,
+        };
         let holiday = if holiday_active {
-            crate::resource::load_bitmap(source, HOLIDAY_BITMAP_NAME).ok()
+            names
+                .holiday
+                .as_deref()
+                .and_then(|name| crate::resource::load_bitmap(source, name).ok())
         } else {
             None
         };
@@ -288,6 +295,7 @@ const WAVE_ZONES_VARIANT1: [WaveZone; 3] = [
 #[derive(Clone, Debug)]
 pub struct Ambient {
     tables: AmbientTables,
+    names: SceneNames,
     assets: Option<AmbientAssets>,
     preloaded: bool,
     pub holiday_id: u8,
@@ -525,12 +533,13 @@ impl Ambient {
     /// An idle ambient engine with no content; `init` replaces it once the
     /// pack's tables are available.
     pub fn empty() -> Self {
-        Self::new(AmbientTables::default())
+        Self::new(AmbientTables::default(), SceneNames::default())
     }
 
-    pub fn new(tables: AmbientTables) -> Self {
+    pub fn new(tables: AmbientTables, names: SceneNames) -> Self {
         Self {
             tables,
+            names,
             assets: None,
             preloaded: false,
             holiday_id: 0,
@@ -552,6 +561,10 @@ impl Ambient {
 
     pub fn tables(&self) -> &AmbientTables {
         &self.tables
+    }
+
+    pub fn names(&self) -> &SceneNames {
+        &self.names
     }
 
     pub fn assets(&self) -> Option<&AmbientAssets> {
@@ -634,7 +647,7 @@ impl Ambient {
         if self.preloaded {
             return Ok(());
         }
-        let loaded = AmbientAssets::load(source, self.holiday_id != 0);
+        let loaded = AmbientAssets::load(source, &self.names, self.holiday_id != 0);
         match loaded {
             Ok(assets) => {
                 self.assets = Some(assets);
@@ -664,7 +677,12 @@ impl Ambient {
         if !needs_load {
             return;
         }
-        if let Ok(holiday) = crate::resource::load_bitmap(source, HOLIDAY_BITMAP_NAME) {
+        let loaded = self
+            .names
+            .holiday
+            .as_deref()
+            .and_then(|name| crate::resource::load_bitmap(source, name).ok());
+        if let Some(holiday) = loaded {
             if let Some(assets) = self.assets.as_mut() {
                 assets.holiday = Some(holiday);
             }
@@ -827,10 +845,13 @@ impl Ambient {
             Backdrop::Solid
         } else {
             let name = if self.modes.scene_mode == SceneMode::Default && slot < 12 {
-                let index = (rng.next_u16() % 3) as usize;
-                self.tables.background.day[index].clone()
+                if self.names.day.is_empty() {
+                    return Err(Error::InvalidTables);
+                }
+                let index = (rng.next_u16() as usize) % self.names.day.len();
+                self.names.day[index].clone()
             } else {
-                self.tables.background.night.clone()
+                self.names.night.clone()
             };
             let scr = crate::resource::load_scene(source, &name)?;
             if scr.width as i32 != width || scr.height as i32 > height {
@@ -1565,7 +1586,10 @@ impl Ambient {
         if self.foam_level == 0 {
             return Ok(());
         }
-        let Some(frame) = assets.foam.frames.get((self.foam_level - 1) as usize) else {
+        let Some(foam) = assets.foam.as_ref() else {
+            return Ok(());
+        };
+        let Some(frame) = foam.frames.get((self.foam_level - 1) as usize) else {
             return Ok(());
         };
         let variant = self.modes.layout_variant.unwrap_or(0) & 1;
@@ -2024,10 +2048,17 @@ mod tests {
         AmbientTables::from_tables(&antics_default_pack::tables()).unwrap()
     }
 
+    fn shipped_names() -> SceneNames {
+        let archive = archive();
+        let source = ArchiveSource(&archive);
+        crate::names::resolve(&antics_default_pack::tables(), &source).unwrap()
+    }
+
     fn ambient_with_archive(archive: &Archive, holiday: bool) -> Ambient {
-        let mut ambient = Ambient::new(shipped_tables());
         let source = ArchiveSource(archive);
-        ambient.set_assets(AmbientAssets::load(&source, holiday).unwrap());
+        let names = crate::names::resolve(&antics_default_pack::tables(), &source).unwrap();
+        let mut ambient = Ambient::new(shipped_tables(), names.clone());
+        ambient.set_assets(AmbientAssets::load(&source, &names, holiday).unwrap());
         ambient
     }
 
@@ -2099,16 +2130,6 @@ mod tests {
     fn parses_shipped_ambient_tables() {
         let tables = shipped_tables();
         assert_eq!(
-            tables.background.day,
-            [
-                String::from("OCEAN00.SCR"),
-                String::from("OCEAN01.SCR"),
-                String::from("OCEAN02.SCR"),
-            ]
-        );
-        assert_eq!(tables.background.night, "NIGHT.SCR");
-        assert_eq!(tables.background.intro, "INTRO.SCR");
-        assert_eq!(
             tables.holiday.for_id(1),
             Some(&HolidayAnchor {
                 sprite: 0,
@@ -2167,38 +2188,25 @@ mod tests {
     fn rejects_malformed_ambient_table_sections() {
         let base = antics_default_pack::tables();
 
-        let mut tables = base.clone();
-        tables.set_section(TAG_BACKGROUND_MOVIES, vec![]);
+        use antics_assets::tables::parse_background_movies;
         assert_eq!(
-            AmbientTables::from_tables(&tables),
+            parse_background_movies(&[]),
             Err(antics_assets::Error::InvalidTables)
         );
-
-        let mut tables = base.clone();
-        tables.set_section(TAG_BACKGROUND_MOVIES, vec![1, 0, 0]);
         assert_eq!(
-            AmbientTables::from_tables(&tables),
+            parse_background_movies(&[1, 0, 0]),
             Err(antics_assets::Error::InvalidTables)
         );
-
-        let mut tables = base.clone();
-        tables.set_section(TAG_BACKGROUND_MOVIES, vec![1, 5, 1, b'A']);
         assert_eq!(
-            AmbientTables::from_tables(&tables),
+            parse_background_movies(&[1, 5, 1, b'A']),
             Err(antics_assets::Error::InvalidTables)
         );
-
-        let mut tables = base.clone();
-        tables.set_section(TAG_BACKGROUND_MOVIES, vec![2, 0, 1, b'A', 0, 1, b'B']);
         assert_eq!(
-            AmbientTables::from_tables(&tables),
+            parse_background_movies(&[2, 0, 1, b'A', 0, 1, b'B']),
             Err(antics_assets::Error::InvalidTables)
         );
-
-        let mut tables = base.clone();
-        tables.set_section(TAG_BACKGROUND_MOVIES, vec![1, 0, 1, 0xFF]);
         assert_eq!(
-            AmbientTables::from_tables(&tables),
+            parse_background_movies(&[1, 0, 1, 0xFF]),
             Err(antics_assets::Error::InvalidTables)
         );
 
@@ -2247,7 +2255,7 @@ mod tests {
 
     #[test]
     fn preload_failure_disables_dependent_systems() {
-        let mut ambient = Ambient::new(shipped_tables());
+        let mut ambient = Ambient::new(shipped_tables(), shipped_names());
         assert_eq!(ambient.preload(&EmptySource), Err(Error::NotFound));
         assert_eq!(ambient.wave_count, 0);
         assert_eq!(ambient.drifter_count, 0);
@@ -2259,7 +2267,7 @@ mod tests {
     fn scene_build_preloads_once_then_lays_out() {
         let archive = archive();
         let source = ArchiveSource(&archive);
-        let mut ambient = Ambient::new(shipped_tables());
+        let mut ambient = Ambient::new(shipped_tables(), shipped_names());
         let mut settings = shipped_settings();
         settings.background = false;
         settings.waves = false;
@@ -2365,7 +2373,7 @@ mod tests {
             build_from_preloaded(&mut ambient, &archive, &settings, 5, 0, &mut rng);
         assert_eq!(
             day_layout.backdrop,
-            Backdrop::Movie(ambient.tables().background.day[expected_index].clone())
+            Backdrop::Movie(ambient.names().day[expected_index].clone())
         );
         assert!(
             matches!(day_layout.backdrop, Backdrop::Movie(ref name) if name.starts_with("OCEAN"))
@@ -2444,7 +2452,7 @@ mod tests {
 
     #[test]
     fn mode_flags_and_gag_modes_reset_and_apply() {
-        let mut ambient = Ambient::new(shipped_tables());
+        let mut ambient = Ambient::new(shipped_tables(), shipped_names());
         assert_eq!(ambient.modes, SceneModes::default());
         ambient.apply_gag_flags(0x0200, 0x3F);
         assert_eq!(ambient.modes.layout_variant, Some(0));
@@ -2828,10 +2836,11 @@ mod tests {
     fn malformed_frames_and_assets_are_guarded() {
         let archive = archive();
         let source = ArchiveSource(&archive);
-        let assets = AmbientAssets::load(&source, true).unwrap();
+        let names = crate::names::resolve(&antics_default_pack::tables(), &source).unwrap();
+        let assets = AmbientAssets::load(&source, &names, true).unwrap();
         let mut tables = shipped_tables();
         tables.holiday.entries[0].sprite = u16::MAX;
-        let mut ambient = Ambient::new(tables);
+        let mut ambient = Ambient::new(tables, names);
         ambient.set_assets(assets);
         ambient.scene_origin = (0, 0);
         ambient.holiday_id = 1;
@@ -2844,7 +2853,7 @@ mod tests {
             (String::from("BACKGRND.BMP"), vec![1, 2, 3]),
             (String::from("MRAFT.BMP"), vec![4, 5, 6]),
         ]);
-        let mut ambient = Ambient::new(shipped_tables());
+        let mut ambient = Ambient::new(shipped_tables(), shipped_names());
         assert!(ambient.preload(&bad).is_err());
         assert_eq!(ambient.wave_count, 0);
         assert_eq!(ambient.drifter_count, 0);
@@ -2896,21 +2905,22 @@ mod tests {
             scr.encode().unwrap()
         }));
         custom_source.push((
-            String::from(SHARED_BITMAP_NAME),
-            archive.get(SHARED_BITMAP_NAME).unwrap().payload.clone(),
+            String::from("BACKGRND.BMP"),
+            archive.get("BACKGRND.BMP").unwrap().payload.clone(),
         ));
         custom_source.push((
-            String::from(FOAM_BITMAP_NAME),
-            archive.get(FOAM_BITMAP_NAME).unwrap().payload.clone(),
+            String::from("MRAFT.BMP"),
+            archive.get("MRAFT.BMP").unwrap().payload.clone(),
         ));
         custom_source.push((
-            String::from(HOLIDAY_BITMAP_NAME),
-            archive.get(HOLIDAY_BITMAP_NAME).unwrap().payload.clone(),
+            String::from("HOLIDAY.BMP"),
+            archive.get("HOLIDAY.BMP").unwrap().payload.clone(),
         ));
         let custom = BytesSource(custom_source);
+        let names = crate::names::resolve(&blob_tables, &custom).unwrap();
+        assert_eq!(names.day[0], "CUSTOM0.SCR");
         let tables = AmbientTables::from_tables(&blob_tables).unwrap();
-        assert_eq!(tables.background.day[0], "CUSTOM0.SCR");
-        let mut ambient = Ambient::new(tables);
+        let mut ambient = Ambient::new(tables, names);
         let mut settings = shipped_settings();
         settings.waves = false;
         settings.clouds = false;

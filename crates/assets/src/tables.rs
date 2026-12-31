@@ -35,6 +35,7 @@ pub const TAG_BACKGROUND_MOVIES: [u8; 4] = *b"BMOV";
 pub const TAG_WAVE_FRAME_TRACKS: [u8; 4] = *b"WFRM";
 pub const TAG_DEFAULT_PALETTE: [u8; 4] = *b"DPAL";
 pub const TAG_GRAY_RAMP: [u8; 4] = *b"GRAM";
+pub const TAG_FILE_NAMES: [u8; 4] = *b"FILR";
 
 /// One tagged payload inside a table container.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -671,15 +672,90 @@ pub fn encode_wave_tracks(tracks: &WaveFrameTracks) -> Vec<u8> {
     out
 }
 
+/// Engine-convention asset names (the `FILR` section): fixed slots in
+/// order — session palette, intro scene, wipe-objects bitmap, shared
+/// backdrop, foam, holiday sprites, clouds. An absent slot carries no name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileNames {
+    pub palette: Option<String>,
+    pub intro: Option<String>,
+    pub walk_objects: Option<String>,
+    pub shared: Option<String>,
+    pub foam: Option<String>,
+    pub holiday: Option<String>,
+    pub clouds: Option<String>,
+}
+
+const FILE_NAME_SLOTS: usize = 7;
+
+/// Decodes the file-names section: seven length-prefixed names in slot
+/// order, a zero length marking an absent slot.
+pub fn parse_file_names(section: &[u8]) -> Result<FileNames, Error> {
+    let mut names: [Option<String>; FILE_NAME_SLOTS] = core::array::from_fn(|_| None);
+    let mut cursor = 0usize;
+    for name in names.iter_mut() {
+        let len = *section.get(cursor).ok_or(Error::InvalidTables)? as usize;
+        cursor += 1;
+        let end = cursor.checked_add(len).ok_or(Error::InvalidTables)?;
+        let bytes = section.get(cursor..end).ok_or(Error::InvalidTables)?;
+        if !bytes.is_empty() {
+            let text = core::str::from_utf8(bytes).map_err(|_| Error::InvalidTables)?;
+            *name = Some(String::from(text));
+        }
+        cursor = end;
+    }
+    if cursor != section.len() {
+        return Err(Error::InvalidTables);
+    }
+    Ok(FileNames {
+        palette: names[0].take(),
+        intro: names[1].take(),
+        walk_objects: names[2].take(),
+        shared: names[3].take(),
+        foam: names[4].take(),
+        holiday: names[5].take(),
+        clouds: names[6].take(),
+    })
+}
+
+/// Encodes the file-names section: seven length-prefixed names in slot
+/// order, a zero length marking an absent slot. A name longer than 255
+/// bytes is [`Error::InvalidName`] rather than a truncated one.
+pub fn encode_file_names(names: &FileNames) -> Result<Vec<u8>, Error> {
+    let slots = [
+        &names.palette,
+        &names.intro,
+        &names.walk_objects,
+        &names.shared,
+        &names.foam,
+        &names.holiday,
+        &names.clouds,
+    ];
+    let mut out = Vec::new();
+    for slot in slots {
+        match slot {
+            Some(name) => {
+                let bytes = name.as_bytes();
+                let len = u8::try_from(bytes.len()).map_err(|_| Error::InvalidName)?;
+                out.push(len);
+                out.extend_from_slice(bytes);
+            }
+            None => out.push(0),
+        }
+    }
+    Ok(out)
+}
+
 /// Ambient content tables decoded from the resource pack.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AmbientTables {
-    pub background: BackgroundMovies,
     pub holiday: HolidayAnchors,
     pub wave_tracks: WaveFrameTracks,
 }
 
-fn parse_background_movies(section: &[u8]) -> Result<BackgroundMovies, Error> {
+/// Decodes the movie-roles section: a count, then (role, length, name)
+/// entries covering the three day variants, night, and intro.
+pub fn parse_background_movies(section: &[u8]) -> Result<BackgroundMovies, Error> {
     let count = *section.first().ok_or(Error::InvalidTables)? as usize;
     let mut cursor = 1usize;
     let mut day: [Option<String>; 3] = [None, None, None];
@@ -768,14 +844,9 @@ fn parse_wave_tracks(section: &[u8]) -> Result<WaveFrameTracks, Error> {
 }
 
 impl AmbientTables {
-    /// Decodes the background-movie, holiday-anchor, and wave-track
-    /// sections; a missing or malformed section is an error.
+    /// Decodes the holiday-anchor and wave-track sections; a missing or
+    /// malformed section is an error.
     pub fn from_tables(tables: &Tables) -> Result<Self, Error> {
-        let background = parse_background_movies(
-            tables
-                .section(TAG_BACKGROUND_MOVIES)
-                .ok_or(Error::InvalidTables)?,
-        )?;
         let holiday = parse_holiday_anchors(
             tables
                 .section(TAG_HOLIDAY_RECTS)
@@ -787,7 +858,6 @@ impl AmbientTables {
                 .ok_or(Error::InvalidTables)?,
         )?;
         Ok(Self {
-            background,
             holiday,
             wave_tracks,
         })
@@ -958,5 +1028,33 @@ mod tests {
         tables.set_section(*b"TEST", vec![3]);
         assert_eq!(tables.len(), 1);
         assert_eq!(tables.section(*b"TEST"), Some(&[3][..]));
+    }
+
+    #[test]
+    fn file_names_round_trip_and_reject_malformed_sections() {
+        let names = FileNames {
+            palette: Some(String::from("P.PAL")),
+            intro: None,
+            walk_objects: Some(String::from("W.BMP")),
+            shared: Some(String::from("S.BMP")),
+            foam: None,
+            holiday: Some(String::from("H.BMP")),
+            clouds: None,
+        };
+        let bytes = encode_file_names(&names).unwrap();
+        assert_eq!(parse_file_names(&bytes), Ok(names));
+        assert_eq!(
+            parse_file_names(&bytes[..bytes.len() - 1]),
+            Err(Error::InvalidTables)
+        );
+        assert_eq!(
+            parse_file_names(&[1, 0xFF, 0, 0, 0, 0, 0, 0]),
+            Err(Error::InvalidTables)
+        );
+        let overlong = FileNames {
+            palette: Some(String::from("x").repeat(256)),
+            ..FileNames::default()
+        };
+        assert_eq!(encode_file_names(&overlong), Err(Error::InvalidName));
     }
 }
