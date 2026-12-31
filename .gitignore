@@ -3,3 +3,4 @@ local/
 resources/
 *.o
 *.wasm
+crates/wasm/static/*.atbl

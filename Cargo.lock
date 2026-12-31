@@ -33,6 +33,5 @@ name = "antics-wasm"
 version = "0.1.0"
 dependencies = [
  "antics-assets",
- "antics-default-pack",
  "antics-runtime",
 ]

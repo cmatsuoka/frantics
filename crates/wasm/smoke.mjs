@@ -55,6 +55,13 @@ free(mapPtr, map.length);
 free(dataPtr, data.length);
 check(code === 0, `set_archive failed: ${code}`);
 
+// Default pack content tables, served beside the module in the shell.
+const defaultTables = await readFile(path.join(root, "crates/wasm/static/default-tables.atbl"));
+const tablesPtr = upload(defaultTables);
+code = wasm.antics_set_default_tables(tablesPtr, defaultTables.length);
+free(tablesPtr, defaultTables.length);
+check(code === 0, `set_default_tables failed: ${code}`);
+
 // WAVE fixtures (ids 1..=25; shipped image lacks 11 and 13).
 const waveDir = process.env.ANTICS_WAVE_DIR
   ?? path.join(root, "..", "castaway", "local", "resources", "wave");

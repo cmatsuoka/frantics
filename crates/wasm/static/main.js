@@ -141,6 +141,18 @@ async function boot({ map, data }) {
   wasm.antics_free(dataPtr, data.length);
   if (code !== 0) throw new Error(`set_archive failed: ${code}`);
 
+  // The default pack's content tables, served beside the module; the
+  // archive's own TABLES.ATBL record (if any) merges over them.
+  const defaultResponse = await fetch("default-tables.atbl");
+  if (!defaultResponse.ok) {
+    throw new Error(`default tables fetch failed: ${defaultResponse.status}`);
+  }
+  const defaultTables = new Uint8Array(await defaultResponse.arrayBuffer());
+  const tablesPtr = upload(wasm, memory, defaultTables);
+  code = wasm.antics_set_default_tables(tablesPtr, defaultTables.length);
+  wasm.antics_free(tablesPtr, defaultTables.length);
+  if (code !== 0) throw new Error(`set_default_tables failed: ${code}`);
+
   const now = performance.now();
   virtualNow = now;
   const date = new Date();

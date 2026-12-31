@@ -44,6 +44,7 @@ struct PreviewState {
     date: Date,
     hm: Hm,
     waves: Vec<Vec<u8>>,
+    default_tables: Option<Vec<u8>>,
     tables: Option<Vec<u8>>,
     dirty_staging: Vec<u16>,
     debug_staging: Vec<u32>,
@@ -188,12 +189,29 @@ pub extern "C" fn antics_set_archive(
         date: Date::new(2000, 1, 1),
         hm: Hm::new(12, 0),
         waves: (0..WAVE_SLOTS).map(|_| Vec::new()).collect(),
+        default_tables: None,
         tables: None,
         dirty_staging: Vec::new(),
         debug_staging: Vec::new(),
         names_staging: Vec::new(),
         settings_staging: [0; SETTINGS_SLOTS],
     });
+    0
+}
+
+/// Upload the default pack's content-table blob (`ATBL` container). The
+/// shell serves it beside the module; overlays merge over this base.
+/// Returns 0 on success or a negative error code.
+#[no_mangle]
+pub extern "C" fn antics_set_default_tables(ptr: u32, len: u32) -> i32 {
+    let bytes = match unsafe { input_bytes(ptr, len) } {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    let Some(state) = state().as_mut() else {
+        return ERR_NOT_INIT;
+    };
+    state.default_tables = Some(bytes.to_vec());
     0
 }
 
@@ -289,6 +307,7 @@ pub extern "C" fn antics_init(
         date,
         hm,
         waves,
+        default_tables,
         tables,
         ..
     } = state;
@@ -301,9 +320,18 @@ pub extern "C" fn antics_init(
         archive: &*archive,
         waves: &*waves,
     };
-    // The shell always supplies the pack's tables: an explicit upload wins,
-    // else the archive's `TABLES.ATBL` record, merged over the default pack.
-    let mut resolved = antics_default_pack::tables();
+    // The shell must upload the default pack's tables first; a host that
+    // skips that call gets a distinct error instead of a generic format
+    // failure deep inside init. An explicit upload wins over the
+    // archive's `TABLES.ATBL` record, merged over this base.
+    let base = match default_tables {
+        Some(bytes) if !bytes.is_empty() => bytes,
+        _ => return ERR_NOT_FOUND,
+    };
+    let mut resolved = match antics_assets::tables::Tables::parse(base) {
+        Ok(parsed) => parsed,
+        Err(error) => return runtime_code(RuntimeError::from(error)),
+    };
     let overlay = match tables {
         Some(bytes) if !bytes.is_empty() => Some(bytes.as_slice()),
         _ => archive
