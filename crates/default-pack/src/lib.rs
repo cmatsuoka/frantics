@@ -3,8 +3,9 @@
 //! This crate holds pack *data* — the typed default constants and the pinned
 //! `ATBL` wire image they encode to through the shared
 //! `antics-assets::tables` codecs (a test pins the two together). The blob
-//! carries only the authored content: show design, wipe art, holiday
-//! anchors, scenery program, day-overlay anchors, and file names. Sections the
+//! carries only the authored content: show design, wipe art,
+//! sprite-overlay parameters, scenery program, day-overlay parameters,
+//! and file names. Sections the
 //! runtime generates at init (transition ranking, scene wipe ids, wave
 //! tracks, props, wave zones, spawn mechanics) are not shipped here; the
 //! palette and gray ramp come from the pack's `PAL` asset plus the engine
@@ -19,7 +20,7 @@
 extern crate alloc;
 
 use antics_assets::tables::{
-    HolidayAnchor, PropDef, Recipe, SceneWipeIds, SpawnRegion, Tables, WaveFrameTracks, WipeEntry,
+    PropDef, Recipe, SceneWipeIds, SpawnRegion, SpriteOverlayAnchor, Tables, WaveFrameTracks, WipeEntry,
     WipeParam, SceneryOp, WaveZone, SCENE_COUNT, SCENERY_ACTION_DRAW, SCENERY_ACTION_REFRESH,
     SCENERY_FLAG_BOUND, SCENERY_FLAG_WATERLINE, SCENERY_GATE_FULL, SCENERY_GATE_LINE,
     SCENERY_MODE_FULL, SCENERY_MODE_LIGHT, SCENERY_VARIANT_ANY, WIPE_ID_COUNT,
@@ -29,10 +30,11 @@ use antics_assets::tables::{
 use alloc::string::String;
 #[cfg(test)]
 use antics_assets::tables::{
-    encode_day_overlay_anchors, encode_file_names, encode_holiday_anchors, encode_option_lists,
-    encode_params, encode_recipes, encode_scenery, encode_wipe_params, encode_wipe_rows,
-    FileNames, Scenery, PARAM_DAY_OVERLAY_ANCHORS, TAG_DEFAULT_PALETTE, TAG_FILE_NAMES,
-    TAG_GRAY_RAMP, TAG_HOLIDAY_RECTS, TAG_OPTION_LISTS, TAG_PARAM, TAG_PROPS, TAG_RECIPE_POOL,
+    encode_day_overlay_anchors, encode_file_names, encode_option_lists, encode_params,
+    encode_recipes, encode_scenery, encode_sprite_overlay_anchors, encode_wipe_params,
+    encode_wipe_rows, FileNames, Scenery, PARAM_DAY_OVERLAY_ANCHORS,
+    PARAM_SPRITE_OVERLAY_ANCHORS, TAG_DEFAULT_PALETTE, TAG_FILE_NAMES, TAG_GRAY_RAMP,
+    TAG_OPTION_LISTS, TAG_PARAM, TAG_PROPS, TAG_RECIPE_POOL,
     TAG_SCENE_WIPE_IDS, TAG_SCENERY, TAG_STING_SOUND, TAG_TRANSITION_MATRIX, TAG_WAVE_FRAME_TRACKS,
     TAG_WAVE_ZONES, TAG_WIPE_PARAMS, TAG_WIPE_ROWS,
 };
@@ -888,12 +890,13 @@ pub const DEFAULT_SCENE_WIPES: [SceneWipeIds; SCENE_COUNT] = [
     SceneWipeIds { stable: 34, transition: 33 },
 ];
 
-/// Shipped default holiday anchors for ids 1..=4, in id order.
-pub const DEFAULT_HOLIDAY_ANCHORS: [HolidayAnchor; 4] = [
-    HolidayAnchor { sprite: 0x0000, dx: 0x019b, dy: 0x012a, w: 40, h: 34 },
-    HolidayAnchor { sprite: 0x0002, dx: 0x0195, dy: 0x010b, w: 56, h: 65 },
-    HolidayAnchor { sprite: 0x0003, dx: 0x016a, dy: 0x009b, w: 152, h: 47 },
-    HolidayAnchor { sprite: 0x0001, dx: 0x014e, dy: 0x011e, w: 128, h: 48 },
+/// Shipped default sprite-overlay anchors for ids 1..=4, in id order
+/// (the pack's seasonal holiday sprites).
+pub const DEFAULT_SPRITE_OVERLAY_ANCHORS: [SpriteOverlayAnchor; 4] = [
+    SpriteOverlayAnchor { sprite: 0x0000, dx: 0x019b, dy: 0x012a, w: 40, h: 34 },
+    SpriteOverlayAnchor { sprite: 0x0002, dx: 0x0195, dy: 0x010b, w: 56, h: 65 },
+    SpriteOverlayAnchor { sprite: 0x0003, dx: 0x016a, dy: 0x009b, w: 152, h: 47 },
+    SpriteOverlayAnchor { sprite: 0x0001, dx: 0x014e, dy: 0x011e, w: 128, h: 48 },
 ];
 
 /// Shipped default wave frame tracks: rows in reverse kind order (row 0 is
@@ -1000,14 +1003,15 @@ fn tables_from_constants() -> Tables {
     tables.set_section(TAG_OPTION_LISTS, encode_option_lists(&DEFAULT_OPTION_LISTS));
     tables.set_section(TAG_WIPE_PARAMS, encode_wipe_params(&DEFAULT_WIPE_PARAMS));
     tables.set_section(TAG_WIPE_ROWS, encode_wipe_rows(&DEFAULT_WIPE_ROWS));
-    tables.set_section(
-        TAG_HOLIDAY_RECTS,
-        encode_holiday_anchors(&DEFAULT_HOLIDAY_ANCHORS),
-    );
     let overlay_anchors = encode_day_overlay_anchors(&DEFAULT_DAY_OVERLAY_ANCHORS);
+    let sprite_overlay_anchors =
+        encode_sprite_overlay_anchors(&DEFAULT_SPRITE_OVERLAY_ANCHORS);
     tables.set_section(
         TAG_PARAM,
-        encode_params(&[(PARAM_DAY_OVERLAY_ANCHORS, overlay_anchors.as_slice())]),
+        encode_params(&[
+            (PARAM_DAY_OVERLAY_ANCHORS, overlay_anchors.as_slice()),
+            (PARAM_SPRITE_OVERLAY_ANCHORS, sprite_overlay_anchors.as_slice()),
+        ]),
     );
     tables.set_section(
         TAG_SCENERY,
@@ -1023,7 +1027,7 @@ fn tables_from_constants() -> Tables {
         walk_objects: Some(String::from("JOHNWALK.BMP")),
         shared: Some(String::from("BACKGRND.BMP")),
         day_overlay: Some(String::from("MRAFT.BMP")),
-        holiday: Some(String::from("HOLIDAY.BMP")),
+        sprite_overlay: Some(String::from("HOLIDAY.BMP")),
         clouds: Some(String::from("CLOUDS.BMP")),
     };
     tables.set_section(
@@ -1052,12 +1056,13 @@ mod tests {
         assert!(tables.section(TAG_OPTION_LISTS).unwrap().len() > 2);
         assert_eq!(tables.section(TAG_WIPE_PARAMS).unwrap().len(), 35 * 3);
         assert!(tables.section(TAG_WIPE_ROWS).unwrap().len() > 2);
-        assert_eq!(tables.section(TAG_HOLIDAY_RECTS).unwrap().len(), 4 * 10);
         let params =
             antics_assets::tables::parse_params(tables.section(TAG_PARAM).unwrap()).unwrap();
-        assert_eq!(params.len(), 1);
+        assert_eq!(params.len(), 2);
         assert_eq!(params[0].0, PARAM_DAY_OVERLAY_ANCHORS);
         assert_eq!(params[0].1.len(), 16);
+        assert_eq!(params[1].0, PARAM_SPRITE_OVERLAY_ANCHORS);
+        assert_eq!(params[1].1.len(), 1 + 4 * 18);
         let scenery = antics_assets::tables::parse_scenery(tables.section(TAG_SCENERY).unwrap())
             .unwrap();
         assert_eq!(scenery.ops.len(), 14);
@@ -1069,7 +1074,7 @@ mod tests {
         assert_eq!(names.walk_objects.as_deref(), Some("JOHNWALK.BMP"));
         assert_eq!(names.shared.as_deref(), Some("BACKGRND.BMP"));
         assert_eq!(names.day_overlay.as_deref(), Some("MRAFT.BMP"));
-        assert_eq!(names.holiday.as_deref(), Some("HOLIDAY.BMP"));
+        assert_eq!(names.sprite_overlay.as_deref(), Some("HOLIDAY.BMP"));
         assert_eq!(names.clouds.as_deref(), Some("CLOUDS.BMP"));
         for tag in [
             antics_assets::tables::TAG_BACKGROUND_MOVIES,

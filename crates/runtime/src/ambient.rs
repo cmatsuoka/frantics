@@ -18,7 +18,8 @@ use crate::rng::Rng;
 use crate::settings::Settings;
 use crate::time::Master;
 use antics_assets::tables::{
-    decode_day_overlay_anchors, AmbientTables, PARAM_DAY_OVERLAY_ANCHORS,
+    decode_day_overlay_anchors, decode_sprite_overlay_anchors, AmbientTables, SpriteOverlayAnchor,
+    PARAM_DAY_OVERLAY_ANCHORS, PARAM_SPRITE_OVERLAY_ANCHORS,
     SCENERY_ACTION_REFRESH, SCENERY_FLAG_BOUND, SCENERY_FLAG_WATERLINE, SCENERY_GATE_LINE,
     SCENERY_MODE_FULL, SCENERY_MODE_LIGHT, SCENERY_VARIANT_ANY,
 };
@@ -73,13 +74,13 @@ impl Default for SceneModes {
 pub struct AmbientAssets {
     pub shared: BitmapSet,
     pub day_overlay: Option<BitmapSet>,
-    pub holiday: Option<BitmapSet>,
+    pub sprite_overlay: Option<BitmapSet>,
 }
 
 impl AmbientAssets {
     /// Loads the shared and day-overlay sets; the day-overlay set is absent when the pack
-    /// declares no day-overlay bitmap, and the holiday set is loaded only when a
-    /// holiday is active, its absence tolerated.
+    /// declares no day-overlay bitmap, and the sprite-overlay set is loaded
+    /// only when an overlay is active, its absence tolerated.
     pub fn load(
         source: &dyn AssetSource,
         names: &SceneNames,
@@ -90,9 +91,9 @@ impl AmbientAssets {
             Some(name) => Some(crate::resource::load_bitmap(source, name)?),
             None => None,
         };
-        let holiday = if holiday_active {
+        let sprite_overlay = if holiday_active {
             names
-                .holiday
+                .sprite_overlay
                 .as_deref()
                 .and_then(|name| crate::resource::load_bitmap(source, name).ok())
         } else {
@@ -101,7 +102,7 @@ impl AmbientAssets {
         Ok(Self {
             shared,
             day_overlay,
-            holiday,
+            sprite_overlay,
         })
     }
 }
@@ -533,28 +534,28 @@ impl Ambient {
         }
     }
 
-    /// Lazily loads the holiday bitmap when a holiday is active but its
+    /// Lazily loads the sprite-overlay bitmap when an overlay is active but its
     /// set is missing.
-    fn ensure_holiday_asset(&mut self, source: &dyn AssetSource) {
+    fn ensure_sprite_overlay_asset(&mut self, source: &dyn AssetSource) {
         if self.holiday_id == 0 {
             return;
         }
         let needs_load = self
             .assets
             .as_ref()
-            .map(|assets| assets.holiday.is_none())
+            .map(|assets| assets.sprite_overlay.is_none())
             .unwrap_or(false);
         if !needs_load {
             return;
         }
         let loaded = self
             .names
-            .holiday
+            .sprite_overlay
             .as_deref()
             .and_then(|name| crate::resource::load_bitmap(source, name).ok());
         if let Some(holiday) = loaded {
             if let Some(assets) = self.assets.as_mut() {
-                assets.holiday = Some(holiday);
+                assets.sprite_overlay = Some(holiday);
             }
         }
     }
@@ -685,7 +686,7 @@ impl Ambient {
             self.preload(source)?;
             return Ok(SceneBuildOutcome::Preloaded);
         }
-        self.ensure_holiday_asset(source);
+        self.ensure_sprite_overlay_asset(source);
         let assets = self.assets.take().ok_or(Error::NotFound)?;
         let result = self.scene_build_inner(
             &assets,
@@ -884,7 +885,7 @@ impl Ambient {
             self.drifter_pass_inner(assets, render, rng)?;
             self.prop_pass_inner(assets, render, master, true, BufferId::Shown)?;
             self.day_overlay_pass_inner(assets, render, None, false, true, BufferId::Shown)?;
-            self.holiday_pass_inner(assets, render, true)?;
+            self.sprite_overlay_pass_inner(assets, render, true)?;
         }
 
         let layout = SceneLayout {
@@ -972,7 +973,7 @@ impl Ambient {
     }
 
     /// Redraws the holiday overlay unconditionally.
-    pub fn forced_holiday(
+    pub fn forced_sprite_overlay(
         &mut self,
         render: &mut Render,
         _framebuffer: &mut Framebuffer,
@@ -983,7 +984,7 @@ impl Ambient {
         let Some(assets) = self.assets.take() else {
             return Ok(());
         };
-        let result = self.holiday_pass_inner(&assets, render, true);
+        let result = self.sprite_overlay_pass_inner(&assets, render, true);
         self.assets = Some(assets);
         result
     }
@@ -1470,7 +1471,21 @@ impl Ambient {
         result
     }
 
-    /// The day-driven overlay anchors: the shipped pack's shore-foam
+        /// The sprite-overlay anchor for the given id; an absent parameter,
+    /// a zero id, or an out-of-range id means no overlay.
+    fn sprite_overlay_anchor(tables: &AmbientTables, id: u8) -> Option<SpriteOverlayAnchor> {
+        if id == 0 {
+            return None;
+        }
+        let (_, payload) = tables
+            .params
+            .iter()
+            .find(|(key, _)| *key == PARAM_SPRITE_OVERLAY_ANCHORS)?;
+        let anchors = decode_sprite_overlay_anchors(payload).ok()?;
+        anchors.get((id - 1) as usize).copied()
+    }
+
+/// The day-driven overlay anchors: the shipped pack's shore-foam
     /// band, two scene-relative points (one per layout variant). Packs
     /// without the parameter run without the overlay.
     fn day_overlay_anchors(tables: &AmbientTables) -> Option<[(i32, i32); 2]> {
@@ -1526,15 +1541,15 @@ impl Ambient {
         Ok(())
     }
 
-    /// Draws the holiday overlay anchored to the scene origin.
-    pub fn holiday_pass(&mut self, render: &mut Render, forced: bool) -> Result<(), Error> {
+    /// Draws the sprite overlay anchored to the scene origin.
+    pub fn sprite_overlay_pass(&mut self, render: &mut Render, forced: bool) -> Result<(), Error> {
         if self.modes.scene_mode == SceneMode::Indoor {
             return Ok(());
         }
         let Some(assets) = self.assets.take() else {
             return Ok(());
         };
-        let result = self.holiday_pass_inner(&assets, render, forced);
+        let result = self.sprite_overlay_pass_inner(&assets, render, forced);
         self.assets = Some(assets);
         result
     }
@@ -1549,7 +1564,7 @@ impl Ambient {
         self.assets = Some(assets);
     }
 
-    fn holiday_pass_inner(
+    fn sprite_overlay_pass_inner(
         &mut self,
         assets: &AmbientAssets,
         render: &mut Render,
@@ -1561,13 +1576,13 @@ impl Ambient {
         if self.modes.scene_mode == SceneMode::Indoor || !self.modes.holiday_enabled {
             return Ok(());
         }
-        let Some(anchor) = self.tables.holiday.for_id(self.holiday_id) else {
+        let Some(anchor) = Self::sprite_overlay_anchor(&self.tables, self.holiday_id) else {
             return Ok(());
         };
-        let Some(holiday) = assets.holiday.as_ref() else {
+        let Some(overlay) = assets.sprite_overlay.as_ref() else {
             return Ok(());
         };
-        let Some(frame) = holiday.frames.get(anchor.sprite as usize) else {
+        let Some(frame) = overlay.frames.get(anchor.sprite as usize) else {
             return Ok(());
         };
         let x = self.scene_origin.0 + anchor.dx;
@@ -1720,7 +1735,7 @@ mod tests {
     use antics_assets::archive::Archive;
     use antics_assets::scr::Scr;
     use antics_assets::tables::{
-        AmbientTables, HolidayAnchor, TAG_BACKGROUND_MOVIES, TAG_HOLIDAY_RECTS,
+        AmbientTables, SpriteOverlayAnchor, TAG_BACKGROUND_MOVIES,
         TAG_WAVE_FRAME_TRACKS,
     };
 
@@ -1924,8 +1939,8 @@ mod tests {
     fn parses_shipped_ambient_tables() {
         let tables = shipped_tables();
         assert_eq!(
-            tables.holiday.for_id(1),
-            Some(&HolidayAnchor {
+            Ambient::sprite_overlay_anchor(&tables, 1),
+            Some(SpriteOverlayAnchor {
                 sprite: 0,
                 dx: 0x19B,
                 dy: 0x12A,
@@ -1934,8 +1949,8 @@ mod tests {
             })
         );
         assert_eq!(
-            tables.holiday.for_id(2),
-            Some(&HolidayAnchor {
+            Ambient::sprite_overlay_anchor(&tables, 2),
+            Some(SpriteOverlayAnchor {
                 sprite: 2,
                 dx: 0x195,
                 dy: 0x10B,
@@ -1944,8 +1959,8 @@ mod tests {
             })
         );
         assert_eq!(
-            tables.holiday.for_id(3),
-            Some(&HolidayAnchor {
+            Ambient::sprite_overlay_anchor(&tables, 3),
+            Some(SpriteOverlayAnchor {
                 sprite: 3,
                 dx: 0x16A,
                 dy: 0x9B,
@@ -1954,8 +1969,8 @@ mod tests {
             })
         );
         assert_eq!(
-            tables.holiday.for_id(4),
-            Some(&HolidayAnchor {
+            Ambient::sprite_overlay_anchor(&tables, 4),
+            Some(SpriteOverlayAnchor {
                 sprite: 1,
                 dx: 0x14E,
                 dy: 0x11E,
@@ -1963,8 +1978,8 @@ mod tests {
                 h: 48,
             })
         );
-        assert_eq!(tables.holiday.for_id(0), None);
-        assert_eq!(tables.holiday.for_id(5), None);
+        assert_eq!(Ambient::sprite_overlay_anchor(&tables, 0), None);
+        assert_eq!(Ambient::sprite_overlay_anchor(&tables, 5), None);
         assert_eq!(tables.wave_tracks.rows[0][0], 26);
         assert_eq!(tables.wave_tracks.rows[1][0], 22);
         assert_eq!(tables.wave_tracks.rows[2][0], 18);
@@ -2009,27 +2024,24 @@ mod tests {
         );
 
         let mut tables = base.clone();
-        tables.set_section(TAG_HOLIDAY_RECTS, vec![0; 39]);
-        assert_eq!(
-            AmbientTables::from_tables(&tables, crate::derive::shipped_ambient_defaults()),
-            Err(antics_assets::Error::InvalidTables)
+        tables.set_section(
+            antics_assets::tables::TAG_PARAM,
+            antics_assets::tables::encode_params(&[(
+                antics_assets::tables::PARAM_DAY_OVERLAY_ANCHORS,
+                &[0; 4][..],
+            )]),
         );
-
-        let mut tables = base.clone();
-        let mut zero_dim = base.section(TAG_HOLIDAY_RECTS).unwrap().to_vec();
-        zero_dim[6] = 0;
-        zero_dim[7] = 0;
-        tables.set_section(TAG_HOLIDAY_RECTS, zero_dim);
         assert_eq!(
             AmbientTables::from_tables(&tables, crate::derive::shipped_ambient_defaults()),
-            Err(antics_assets::Error::InvalidTables)
+            Err(antics_assets::Error::InvalidTables),
+            "a known parameter with a malformed payload is rejected"
         );
 
         let mut tables = base.clone();
         tables.set_section(
             antics_assets::tables::TAG_PARAM,
             antics_assets::tables::encode_params(&[(
-                antics_assets::tables::PARAM_DAY_OVERLAY_ANCHORS,
+                antics_assets::tables::PARAM_SPRITE_OVERLAY_ANCHORS,
                 &[0; 4][..],
             )]),
         );
@@ -2404,7 +2416,7 @@ mod tests {
         ambient.holiday_id = 1;
         ambient.modes.holiday_enabled = true;
         let mut render = Render::new(640, 480);
-        ambient.holiday_pass(&mut render, false).unwrap();
+        ambient.sprite_overlay_pass(&mut render, false).unwrap();
         assert_eq!(render.queue.pending(), 0);
         render
             .enqueue(
@@ -2417,7 +2429,7 @@ mod tests {
                 0,
             )
             .unwrap();
-        ambient.holiday_pass(&mut render, false).unwrap();
+        ambient.sprite_overlay_pass(&mut render, false).unwrap();
         assert!(render.queue.pending() > 1);
 
         ambient.modes.holiday_enabled = false;
@@ -2433,19 +2445,19 @@ mod tests {
                 0,
             )
             .unwrap();
-        ambient.holiday_pass(&mut render, true).unwrap();
+        ambient.sprite_overlay_pass(&mut render, true).unwrap();
         assert_eq!(render.queue.pending(), 1);
 
         ambient.modes.holiday_enabled = true;
         ambient.holiday_id = 0;
         let mut render = Render::new(640, 480);
-        ambient.holiday_pass(&mut render, true).unwrap();
+        ambient.sprite_overlay_pass(&mut render, true).unwrap();
         assert_eq!(render.queue.pending(), 0);
 
         ambient.holiday_id = 1;
         ambient.modes.scene_mode = SceneMode::Indoor;
         let mut render = Render::new(640, 480);
-        ambient.holiday_pass(&mut render, true).unwrap();
+        ambient.sprite_overlay_pass(&mut render, true).unwrap();
         assert_eq!(render.queue.pending(), 0);
     }
 
@@ -2651,14 +2663,19 @@ mod tests {
         let names = crate::names::resolve(&antics_default_pack::tables(), &source).unwrap();
         let assets = AmbientAssets::load(&source, &names, true).unwrap();
         let mut tables = shipped_tables();
-        tables.holiday.entries[0].sprite = u16::MAX;
+        for (key, payload) in &mut tables.params {
+            if *key == PARAM_SPRITE_OVERLAY_ANCHORS {
+                payload[1] = 0xFF;
+                payload[2] = 0xFF;
+            }
+        }
         let mut ambient = Ambient::new(tables, names);
         ambient.set_assets(assets);
         ambient.scene_origin = (0, 0);
         ambient.holiday_id = 1;
         ambient.modes.layout_variant = Some(0);
         let mut render = Render::new(640, 480);
-        ambient.holiday_pass(&mut render, true).unwrap();
+        ambient.sprite_overlay_pass(&mut render, true).unwrap();
         assert_eq!(render.queue.pending(), 0);
 
         let bad = BytesSource(vec![

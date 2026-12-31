@@ -690,9 +690,9 @@ impl Runtime {
         if let Some(entry) = animator_sprite {
             self.draw_wipe(entry)?;
         }
-        // The holiday overlay paints over the transition sprite, so it
+        // The sprite overlay paints over the transition sprite, so it
         // must be drawn after the wipe draw.
-        self.ambient.holiday_pass(&mut self.render, false)?;
+        self.ambient.sprite_overlay_pass(&mut self.render, false)?;
         self.render
             .flush(&render::DEFAULT_FLUSH_ORDER, &mut self.framebuffer);
         Ok(())

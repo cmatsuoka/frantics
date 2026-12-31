@@ -33,8 +33,9 @@ pub struct SceneNames {
     pub shared: String,
     /// Day-overlay animation bitmap (`.BMP`), absent when the pack declares none.
     pub day_overlay: Option<String>,
-    /// Holiday overlay sprite bitmap (`.BMP`), absent when the pack declares none.
-    pub holiday: Option<String>,
+    /// Sprite-overlay animation bitmap (the seasonal event sprites),
+    /// absent when the pack declares none.
+    pub sprite_overlay: Option<String>,
     /// Clouds bitmap (`.BMP`), absent when the pack declares none
     /// (recorded for the pack convention only).
     pub clouds: Option<String>,
@@ -85,9 +86,9 @@ pub fn resolve(tables: &Tables, source: &dyn AssetSource) -> Result<SceneNames, 
         &records,
     )
     .ok_or(Error::InvalidTables)?;
-    let holiday = literal(
-        manifest.as_ref().map(|m| m.holiday.as_slice()),
-        files.as_ref().and_then(|f| f.holiday.as_deref()),
+    let sprite_overlay = literal(
+        manifest.as_ref().map(|m| m.sprite_overlay.as_slice()),
+        files.as_ref().and_then(|f| f.sprite_overlay.as_deref()),
         &records,
     );
     let day_overlay = literal(
@@ -128,7 +129,7 @@ pub fn resolve(tables: &Tables, source: &dyn AssetSource) -> Result<SceneNames, 
         night,
         shared,
         day_overlay,
-        holiday,
+        sprite_overlay,
         clouds,
     })
 }
@@ -297,7 +298,7 @@ mod tests {
         assert_eq!(names.night, "NIGHT.SCR");
         assert_eq!(names.shared, "BACKGRND.BMP");
         assert_eq!(names.day_overlay.as_deref(), Some("MRAFT.BMP"));
-        assert_eq!(names.holiday.as_deref(), Some("HOLIDAY.BMP"));
+        assert_eq!(names.sprite_overlay.as_deref(), Some("HOLIDAY.BMP"));
         assert_eq!(names.clouds.as_deref(), Some("CLOUDS.BMP"));
     }
 
@@ -311,7 +312,7 @@ mod tests {
             "night*.scr",
             "myshared.bmp",
             "myclouds.bmp",
-            "myholiday.bmp",
+            "myoverlay.bmp",
             "*.ads",
             "myoverlay.bmp",
         ]);
@@ -339,7 +340,7 @@ mod tests {
         assert_eq!(names.night, "NIGHTX.SCR");
         assert_eq!(names.shared, "MYSHARED.BMP");
         assert_eq!(names.day_overlay.as_deref(), Some("MYOVERLAY.BMP"));
-        assert_eq!(names.holiday.as_deref(), Some("MYHOLIDAY.BMP"));
+        assert_eq!(names.sprite_overlay.as_deref(), Some("MYOVERLAY.BMP"));
         assert_eq!(names.clouds.as_deref(), Some("MYCLOUDS.BMP"));
     }
 
@@ -420,7 +421,7 @@ mod tests {
             walk_objects: Some(String::from("JOHNWALK.BMP")),
             shared: Some(String::from("BACKGRND.BMP")),
             day_overlay: Some(String::from("MRAFT.BMP")),
-            holiday: Some(String::from("HOLIDAY.BMP")),
+            sprite_overlay: Some(String::from("HOLIDAY.BMP")),
             clouds: Some(String::from("CLOUDS.BMP")),
         };
         tables.set_section(TAG_FILE_NAMES, encode_file_names(&files).unwrap());
@@ -477,7 +478,7 @@ mod tests {
             walk_objects: Some(String::from("WRONGWALK.BMP")),
             shared: Some(String::from("WRONGSHARED.BMP")),
             day_overlay: Some(String::from("WRONGOVERLAY.BMP")),
-            holiday: Some(String::from("WRONGHOLIDAY.BMP")),
+            sprite_overlay: Some(String::from("WRONGHOLIDAY.BMP")),
             clouds: Some(String::from("WRONGCLOUDS.BMP")),
         };
         tables.set_section(TAG_FILE_NAMES, encode_file_names(&files).unwrap());
@@ -489,12 +490,12 @@ mod tests {
         assert_eq!(names.night, "NIGHT.SCR");
         assert_eq!(names.shared, "BACKGRND.BMP");
         assert_eq!(names.day_overlay.as_deref(), Some("MRAFT.BMP"));
-        assert_eq!(names.holiday.as_deref(), Some("HOLIDAY.BMP"));
+        assert_eq!(names.sprite_overlay.as_deref(), Some("HOLIDAY.BMP"));
         assert_eq!(names.clouds.as_deref(), Some("CLOUDS.BMP"));
     }
 
     #[test]
-    fn absent_holiday_slot_resolves_without_a_name() {
+    fn absent_sprite_overlay_slot_resolves_without_a_name() {
         let source = MapSource::names(&[
             "JOHNCAST.PAL",
             "INTRO.SCR",
@@ -512,7 +513,7 @@ mod tests {
             walk_objects: Some(String::from("JOHNWALK.BMP")),
             shared: Some(String::from("BACKGRND.BMP")),
             day_overlay: Some(String::from("MRAFT.BMP")),
-            holiday: None,
+            sprite_overlay: None,
             clouds: Some(String::from("CLOUDS.BMP")),
         };
         tables.set_section(TAG_FILE_NAMES, encode_file_names(&files).unwrap());
@@ -523,7 +524,7 @@ mod tests {
         });
         tables.set_section(TAG_BACKGROUND_MOVIES, movies);
         let names = resolve(&tables, &source).unwrap();
-        assert_eq!(names.holiday, None);
+        assert_eq!(names.sprite_overlay, None);
     }
 
     #[test]
@@ -536,7 +537,7 @@ mod tests {
             "night*.scr",
             "myshared.bmp",
             "myclouds.bmp",
-            "myholiday.bmp",
+            "myoverlay.bmp",
             "*.ads",
         ]);
         let source = MapSource::new(&[

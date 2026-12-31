@@ -31,7 +31,6 @@ pub const TAG_WIPE_ROWS: [u8; 4] = *b"WROW";
 pub const TAG_SCENE_WIPE_IDS: [u8; 4] = *b"SWID";
 pub const TAG_RECIPE_POOL: [u8; 4] = *b"RECP";
 pub const TAG_ADS_REGISTRY: [u8; 4] = *b"ADSR";
-pub const TAG_HOLIDAY_RECTS: [u8; 4] = *b"HOLR";
 pub const TAG_BACKGROUND_MOVIES: [u8; 4] = *b"BMOV";
 pub const TAG_WAVE_FRAME_TRACKS: [u8; 4] = *b"WFRM";
 pub const TAG_DEFAULT_PALETTE: [u8; 4] = *b"DPAL";
@@ -49,6 +48,13 @@ pub const TAG_PARAM: [u8; 4] = *b"PARM";
 /// feature omits the key, and packs may carry unknown keys for features
 /// this engine version does not know.
 pub const PARAM_DAY_OVERLAY_ANCHORS: u16 = 1;
+
+/// Engine-convention parameter key: the sprite-overlay anchors — a
+/// count byte followed by per-id records (`sprite u16, dx, dy, w, h`
+/// i32). The shipped pack uses it for its four seasonal holiday
+/// sprites, picked by id 1..=4; a pack without that feature omits the
+/// key.
+pub const PARAM_SPRITE_OVERLAY_ANCHORS: u16 = 2;
 
 /// One tagged payload inside a table container.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -670,10 +676,10 @@ pub fn encode_background_movies(movies: &BackgroundMovieNames) -> Vec<u8> {
     out
 }
 
-/// Where a holiday overlay attaches: a sprite index plus an anchor rect
+/// Where a sprite overlay attaches: a sprite index plus an anchor rect
 /// relative to the scene origin.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct HolidayAnchor {
+pub struct SpriteOverlayAnchor {
     pub sprite: u16,
     pub dx: i32,
     pub dy: i32,
@@ -681,33 +687,49 @@ pub struct HolidayAnchor {
     pub h: i32,
 }
 
-/// Holiday anchors for ids 1..=4.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HolidayAnchors {
-    pub entries: [HolidayAnchor; 4],
-}
-
-impl HolidayAnchors {
-    pub fn for_id(&self, holiday_id: u8) -> Option<&HolidayAnchor> {
-        if (1..=4).contains(&holiday_id) {
-            self.entries.get((holiday_id - 1) as usize)
-        } else {
-            None
-        }
-    }
-}
-
-/// Encodes the section as four 5-word records (sprite, dx, dy, w, h).
-pub fn encode_holiday_anchors(anchors: &[HolidayAnchor; 4]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(anchors.len() * 10);
+/// Encodes the [`PARAM_SPRITE_OVERLAY_ANCHORS`] payload: a count byte,
+/// then per overlay id a sprite index and a scene-relative rect
+/// (`sprite u16, dx, dy, w, h i32`).
+pub fn encode_sprite_overlay_anchors(anchors: &[SpriteOverlayAnchor]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + anchors.len() * 18);
+    out.push(anchors.len() as u8);
     for anchor in anchors {
         out.extend_from_slice(&anchor.sprite.to_le_bytes());
         for value in [anchor.dx, anchor.dy, anchor.w, anchor.h] {
-            let word = value.clamp(0, u16::MAX as i32) as u16;
-            out.extend_from_slice(&word.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
         }
     }
     out
+}
+
+/// Decodes the [`PARAM_SPRITE_OVERLAY_ANCHORS`] payload: at most four
+/// entries; a length mismatch or non-positive rect is invalid.
+pub fn decode_sprite_overlay_anchors(payload: &[u8]) -> Result<Vec<SpriteOverlayAnchor>, Error> {
+    let count = *payload.first().ok_or(Error::InvalidTables)? as usize;
+    if count > 4 {
+        return Err(Error::InvalidTables);
+    }
+    if payload.len() != 1 + count * 18 {
+        return Err(Error::InvalidTables);
+    }
+    let mut anchors = Vec::with_capacity(count);
+    for chunk in payload[1..].chunks_exact(18) {
+        let word = |at: usize| {
+            i32::from_le_bytes([chunk[at], chunk[at + 1], chunk[at + 2], chunk[at + 3]])
+        };
+        let anchor = SpriteOverlayAnchor {
+            sprite: u16::from_le_bytes([chunk[0], chunk[1]]),
+            dx: word(2),
+            dy: word(6),
+            w: word(10),
+            h: word(14),
+        };
+        if anchor.w <= 0 || anchor.h <= 0 {
+            return Err(Error::InvalidTables);
+        }
+        anchors.push(anchor);
+    }
+    Ok(anchors)
 }
 
 /// Frame tracks per wave kind: each row lists the shared-frame indexes
@@ -744,7 +766,7 @@ pub fn encode_wave_tracks(tracks: &WaveFrameTracks) -> Vec<u8> {
 
 /// Engine-convention asset names (the `FILR` section): fixed slots in
 /// order — session palette, intro scene, wipe-objects bitmap, shared
-/// backdrop, day overlay, holiday sprites, clouds. An absent slot carries no name.
+/// backdrop, day overlay, sprite-overlay sprites, clouds. An absent slot carries no name.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileNames {
     pub palette: Option<String>,
@@ -752,7 +774,7 @@ pub struct FileNames {
     pub walk_objects: Option<String>,
     pub shared: Option<String>,
     pub day_overlay: Option<String>,
-    pub holiday: Option<String>,
+    pub sprite_overlay: Option<String>,
     pub clouds: Option<String>,
 }
 
@@ -783,7 +805,7 @@ pub fn parse_file_names(section: &[u8]) -> Result<FileNames, Error> {
         walk_objects: names[2].take(),
         shared: names[3].take(),
         day_overlay: names[4].take(),
-        holiday: names[5].take(),
+        sprite_overlay: names[5].take(),
         clouds: names[6].take(),
     })
 }
@@ -799,7 +821,7 @@ pub fn encode_file_names(names: &FileNames) -> Result<Vec<u8>, Error> {
         &names.walk_objects,
         &names.shared,
         &names.day_overlay,
-        &names.holiday,
+        &names.sprite_overlay,
         &names.clouds,
     ];
     let mut out = Vec::new();
@@ -1190,7 +1212,6 @@ pub fn decode_day_overlay_anchors(payload: &[u8]) -> Result<[(i32, i32); 2], Err
 /// Ambient content tables decoded from the resource pack.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AmbientTables {
-    pub holiday: HolidayAnchors,
     pub wave_tracks: WaveFrameTracks,
     pub spawn: SpawnLayout,
     /// Engine-convention parameters `(key, payload)`; unknown keys are
@@ -1253,31 +1274,6 @@ pub fn parse_background_movies(section: &[u8]) -> Result<BackgroundMovies, Error
     })
 }
 
-fn parse_holiday_anchors(section: &[u8]) -> Result<HolidayAnchors, Error> {
-    if section.len() != 4 * 10 {
-        return Err(Error::InvalidTables);
-    }
-    let mut entries = [HolidayAnchor::default(); 4];
-    for (index, chunk) in section.chunks_exact(10).enumerate() {
-        let sprite = read_u16(chunk, 0).ok_or(Error::InvalidTables)?;
-        let dx = read_u16(chunk, 2).ok_or(Error::InvalidTables)? as i32;
-        let dy = read_u16(chunk, 4).ok_or(Error::InvalidTables)? as i32;
-        let w = read_u16(chunk, 6).ok_or(Error::InvalidTables)? as i32;
-        let h = read_u16(chunk, 8).ok_or(Error::InvalidTables)? as i32;
-        if w <= 0 || h <= 0 {
-            return Err(Error::InvalidTables);
-        }
-        entries[index] = HolidayAnchor {
-            sprite,
-            dx,
-            dy,
-            w,
-            h,
-        };
-    }
-    Ok(HolidayAnchors { entries })
-}
-
 fn parse_wave_tracks(section: &[u8]) -> Result<WaveFrameTracks, Error> {
     if section.len() != 3 * 8 {
         return Err(Error::InvalidTables);
@@ -1307,20 +1303,14 @@ pub struct AmbientDefaults {
 }
 
 impl AmbientTables {
-    /// Decodes the holiday-anchor section (always required) and the
-    /// parameter and generatable sections: absent parameters are fine,
-    /// a malformed present section or known-parameter payload is
-    /// `InvalidTables`, and `defaults` substitute for any section the
-    /// blob omits. A missing wave-track default is an error; props and
-    /// zones fall back to feature-off when neither the blob nor the
-    /// defaults supply them. Spawn has no wire section: it always comes
-    /// from `defaults`.
+    /// Decodes the parameter and generatable sections: absent
+    /// parameters are fine, a malformed present section or
+    /// known-parameter payload is `InvalidTables`, and `defaults`
+    /// substitute for any section the blob omits. A missing wave-track
+    /// default is an error; props and zones fall back to feature-off when
+    /// neither the blob nor the defaults supply them. Spawn has no wire
+    /// section: it always comes from `defaults`.
     pub fn from_tables(tables: &Tables, defaults: AmbientDefaults) -> Result<Self, Error> {
-        let holiday = parse_holiday_anchors(
-            tables
-                .section(TAG_HOLIDAY_RECTS)
-                .ok_or(Error::InvalidTables)?,
-        )?;
         let wave_tracks = match tables.section(TAG_WAVE_FRAME_TRACKS) {
             Some(section) => parse_wave_tracks(section)?,
             None => defaults.wave_tracks.ok_or(Error::InvalidTables)?,
@@ -1347,10 +1337,12 @@ impl AmbientTables {
             if *key == PARAM_DAY_OVERLAY_ANCHORS {
                 decode_day_overlay_anchors(payload)?;
             }
+            if *key == PARAM_SPRITE_OVERLAY_ANCHORS {
+                decode_sprite_overlay_anchors(payload)?;
+            }
         }
         let spawn = defaults.spawn;
         Ok(Self {
-            holiday,
             wave_tracks,
             spawn,
             params,
@@ -1528,6 +1520,28 @@ mod tests {
     }
 
     #[test]
+    fn sprite_overlay_anchor_payloads_round_trip_and_reject_malformed() {
+        let anchors = [
+            SpriteOverlayAnchor { sprite: 0, dx: 0x19B, dy: 0x12A, w: 40, h: 34 },
+            SpriteOverlayAnchor { sprite: 2, dx: 0x195, dy: 0x10B, w: 56, h: 65 },
+        ];
+        let encoded = encode_sprite_overlay_anchors(&anchors);
+        assert_eq!(decode_sprite_overlay_anchors(&encoded), Ok(anchors.to_vec()));
+        assert_eq!(decode_sprite_overlay_anchors(&[]), Err(Error::InvalidTables));
+        assert_eq!(decode_sprite_overlay_anchors(&[5]), Err(Error::InvalidTables));
+        assert_eq!(
+            decode_sprite_overlay_anchors(&encoded[..encoded.len() - 1]),
+            Err(Error::InvalidTables)
+        );
+        let mut zero_width = encoded.clone();
+        zero_width[11] = 0;
+        zero_width[12] = 0;
+        zero_width[13] = 0;
+        zero_width[14] = 0;
+        assert_eq!(decode_sprite_overlay_anchors(&zero_width), Err(Error::InvalidTables));
+    }
+
+    #[test]
     fn file_names_round_trip_and_reject_malformed_sections() {
         let names = FileNames {
             palette: Some(String::from("P.PAL")),
@@ -1535,7 +1549,7 @@ mod tests {
             walk_objects: Some(String::from("W.BMP")),
             shared: Some(String::from("S.BMP")),
             day_overlay: None,
-            holiday: Some(String::from("H.BMP")),
+            sprite_overlay: Some(String::from("H.BMP")),
             clouds: None,
         };
         let bytes = encode_file_names(&names).unwrap();

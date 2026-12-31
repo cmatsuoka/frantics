@@ -8,7 +8,7 @@ use crate::Error;
 
 /// Manifest roles in the shipped line order: intro scene, session
 /// palette, wipe-objects bitmap, day backdrop pattern, night backdrop
-/// pattern, shared bitmap, clouds bitmap, holiday bitmap, gag pack
+/// pattern, shared bitmap, clouds bitmap, sprite-overlay bitmap, gag pack
 /// pattern. An optional tenth line names the day-overlay bitmap (the shore-foam
 /// band in the shipped pack).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,7 +20,7 @@ pub struct Manifest {
     pub night: Vec<u8>,
     pub shared: Vec<u8>,
     pub clouds: Vec<u8>,
-    pub holiday: Vec<u8>,
+    pub sprite_overlay: Vec<u8>,
     pub gag: Vec<u8>,
     pub day_overlay: Option<Vec<u8>>,
 }
@@ -48,7 +48,7 @@ pub fn manifest(payload: &[u8]) -> Result<Manifest, Error> {
         night: next()?,
         shared: next()?,
         clouds: next()?,
-        holiday: next()?,
+        sprite_overlay: next()?,
         gag: next()?,
         day_overlay,
     })
@@ -252,7 +252,7 @@ mod tests {
         assert_eq!(parsed.night, b"night*.scr");
         assert_eq!(parsed.shared, b"backgrnd.bmp");
         assert_eq!(parsed.clouds, b"clouds.bmp");
-        assert_eq!(parsed.holiday, b"holiday.bmp");
+        assert_eq!(parsed.sprite_overlay, b"holiday.bmp");
         assert_eq!(parsed.gag, b"*.ads");
         assert_eq!(parsed.day_overlay, None);
     }
