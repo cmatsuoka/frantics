@@ -38,6 +38,9 @@ pub const TAG_DEFAULT_PALETTE: [u8; 4] = *b"DPAL";
 pub const TAG_GRAY_RAMP: [u8; 4] = *b"GRAM";
 pub const TAG_FILE_NAMES: [u8; 4] = *b"FILR";
 pub const TAG_STING_SOUND: [u8; 4] = *b"STIN";
+pub const TAG_PROPS: [u8; 4] = *b"PROP";
+pub const TAG_WAVE_ZONES: [u8; 4] = *b"WZON";
+pub const TAG_SCENERY: [u8; 4] = *b"SCNY";
 
 /// One tagged payload inside a table container.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -771,11 +774,267 @@ pub fn parse_sting_sound(section: &[u8]) -> Result<u8, Error> {
     }
 }
 
+/// A static prop: scene-relative placement plus shared-frame animation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PropDef {
+    pub id: u8,
+    pub dx: i32,
+    pub dy: i32,
+    pub w: i32,
+    pub h: i32,
+    pub frame_base: u16,
+    pub counter: u8,
+}
+
+/// Scenery rect (scene-relative) that suppresses wave sprites fully
+/// contained in it; also the island bounding gate for the detail pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaveZone {
+    pub dx: i32,
+    pub dy: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Which effect modes a scenery op runs in (bit flags).
+pub const SCENERY_MODE_LIGHT: u8 = 1;
+pub const SCENERY_MODE_FULL: u8 = 2;
+/// `variant` value meaning the op runs in every layout variant.
+pub const SCENERY_VARIANT_ANY: u8 = 2;
+/// Action: draw a shared-set frame at the gate origin, or refresh a prop.
+pub const SCENERY_ACTION_DRAW: u8 = 0;
+pub const SCENERY_ACTION_REFRESH: u8 = 1;
+/// Gate: whole-rect overlap, or just the dirty rect's bottom edge line.
+pub const SCENERY_GATE_FULL: u8 = 0;
+pub const SCENERY_GATE_LINE: u8 = 1;
+/// Flags: gate by the island bounding rect, or by the waterline.
+pub const SCENERY_FLAG_BOUND: u8 = 1;
+pub const SCENERY_FLAG_WATERLINE: u8 = 2;
+
+/// One clipped scenery refresh op in the island detail pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneryOp {
+    pub variant: u8,
+    pub modes: u8,
+    pub action: u8,
+    pub id: u8,
+    pub gate_kind: u8,
+    pub flags: u8,
+    pub dx: i32,
+    pub dy: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// The island scenery refresh program: shared gates plus an ordered op
+/// list. Ops run in list order; per-op `variant`/`modes`/`flags` filter
+/// which ops apply to a given call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scenery {
+    pub waterline: i32,
+    pub bound: WaveZone,
+    pub ops: Vec<SceneryOp>,
+}
+
+/// Encodes props as `variant_count`, then per variant a count and fixed
+/// records (id, counter, frame_base, dx, dy, w, h).
+pub fn encode_props(variants: &[&[PropDef]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(variants.len() as u8);
+    for props in variants {
+        out.push(props.len() as u8);
+        for prop in props.iter() {
+            out.push(prop.id);
+            out.push(prop.counter);
+            out.extend_from_slice(&prop.frame_base.to_le_bytes());
+            for value in [prop.dx, prop.dy, prop.w, prop.h] {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Decodes the props section; trailing bytes or a truncated record are
+/// an error.
+pub fn parse_props(section: &[u8]) -> Result<Vec<Vec<PropDef>>, Error> {
+    let mut cursor = 0usize;
+    let variant_count = *section.get(cursor).ok_or(Error::InvalidTables)? as usize;
+    cursor += 1;
+    let mut variants = Vec::with_capacity(variant_count);
+    for _ in 0..variant_count {
+        let count = *section.get(cursor).ok_or(Error::InvalidTables)? as usize;
+        cursor += 1;
+        let mut props = Vec::with_capacity(count);
+        for _ in 0..count {
+            let end = cursor.checked_add(20).ok_or(Error::InvalidTables)?;
+            let bytes = section.get(cursor..end).ok_or(Error::InvalidTables)?;
+            props.push(PropDef {
+                id: bytes[0],
+                counter: bytes[1],
+                frame_base: u16::from_le_bytes([bytes[2], bytes[3]]),
+                dx: i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+                dy: i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+                w: i32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+                h: i32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            });
+            cursor = end;
+        }
+        variants.push(props);
+    }
+    if cursor != section.len() {
+        return Err(Error::InvalidTables);
+    }
+    Ok(variants)
+}
+
+/// Encodes wave zones as `variant_count`, then per variant a count and
+/// four-word rects.
+pub fn encode_wave_zones(variants: &[&[WaveZone]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(variants.len() as u8);
+    for zones in variants {
+        out.push(zones.len() as u8);
+        for zone in zones.iter() {
+            for value in [zone.dx, zone.dy, zone.w, zone.h] {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Decodes the wave-zone section.
+pub fn parse_wave_zones(section: &[u8]) -> Result<Vec<Vec<WaveZone>>, Error> {
+    let mut cursor = 0usize;
+    let variant_count = *section.get(cursor).ok_or(Error::InvalidTables)? as usize;
+    cursor += 1;
+    let mut variants = Vec::with_capacity(variant_count);
+    for _ in 0..variant_count {
+        let count = *section.get(cursor).ok_or(Error::InvalidTables)? as usize;
+        cursor += 1;
+        let mut zones = Vec::with_capacity(count);
+        for _ in 0..count {
+            let end = cursor.checked_add(16).ok_or(Error::InvalidTables)?;
+            let bytes = section.get(cursor..end).ok_or(Error::InvalidTables)?;
+            zones.push(WaveZone {
+                dx: i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                dy: i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+                w: i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+                h: i32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            });
+            cursor = end;
+        }
+        variants.push(zones);
+    }
+    if cursor != section.len() {
+        return Err(Error::InvalidTables);
+    }
+    Ok(variants)
+}
+
+/// Encodes the scenery program: waterline, island bound, op count, then
+/// each op as six flag bytes and a four-word gate rect.
+pub fn encode_scenery(scenery: &Scenery) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&scenery.waterline.to_le_bytes());
+    for value in [
+        scenery.bound.dx,
+        scenery.bound.dy,
+        scenery.bound.w,
+        scenery.bound.h,
+    ] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.push(scenery.ops.len() as u8);
+    for op in &scenery.ops {
+        out.extend_from_slice(&[
+            op.variant,
+            op.modes,
+            op.action,
+            op.id,
+            op.gate_kind,
+            op.flags,
+        ]);
+        for value in [op.dx, op.dy, op.w, op.h] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Decodes the scenery section.
+pub fn parse_scenery(section: &[u8]) -> Result<Scenery, Error> {
+    fn take_i32(section: &[u8], cursor: &mut usize) -> Result<i32, Error> {
+        let end = cursor.checked_add(4).ok_or(Error::InvalidTables)?;
+        let bytes = section.get(*cursor..end).ok_or(Error::InvalidTables)?;
+        *cursor = end;
+        Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    let mut cursor = 0usize;
+    let waterline = take_i32(section, &mut cursor)?;
+    let bound = WaveZone {
+        dx: take_i32(section, &mut cursor)?,
+        dy: take_i32(section, &mut cursor)?,
+        w: take_i32(section, &mut cursor)?,
+        h: take_i32(section, &mut cursor)?,
+    };
+    let op_count = *section.get(cursor).ok_or(Error::InvalidTables)? as usize;
+    cursor += 1;
+    let mut ops = Vec::with_capacity(op_count);
+    for _ in 0..op_count {
+        let header_end = cursor.checked_add(6).ok_or(Error::InvalidTables)?;
+        let header = section.get(cursor..header_end).ok_or(Error::InvalidTables)?;
+        cursor = header_end;
+        let dx = take_i32(section, &mut cursor)?;
+        let dy = take_i32(section, &mut cursor)?;
+        let w = take_i32(section, &mut cursor)?;
+        let h = take_i32(section, &mut cursor)?;
+        if header[0] > SCENERY_VARIANT_ANY
+            || header[1] == 0
+            || header[1] & !(SCENERY_MODE_LIGHT | SCENERY_MODE_FULL) != 0
+            || header[2] > SCENERY_ACTION_REFRESH
+            || header[4] > SCENERY_GATE_LINE
+            || header[5] & !(SCENERY_FLAG_BOUND | SCENERY_FLAG_WATERLINE) != 0
+        {
+            return Err(Error::InvalidTables);
+        }
+        ops.push(SceneryOp {
+            variant: header[0],
+            modes: header[1],
+            action: header[2],
+            id: header[3],
+            gate_kind: header[4],
+            flags: header[5],
+            dx,
+            dy,
+            w,
+            h,
+        });
+    }
+    if cursor != section.len() {
+        return Err(Error::InvalidTables);
+    }
+    Ok(Scenery {
+        waterline,
+        bound,
+        ops,
+    })
+}
+
 /// Ambient content tables decoded from the resource pack.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AmbientTables {
     pub holiday: HolidayAnchors,
     pub wave_tracks: WaveFrameTracks,
+    /// Props per layout variant; a pack with a single variant reuses its
+    /// first entry for every layout.
+    pub props: Vec<Vec<PropDef>>,
+    /// Wave-suppression zones per layout variant (same single-variant
+    /// fallback as props).
+    pub wave_zones: Vec<Vec<WaveZone>>,
+    pub scenery: Option<Scenery>,
 }
 
 /// Decodes the movie-roles section: a count, then (role, length, name)
@@ -882,9 +1141,27 @@ impl AmbientTables {
                 .section(TAG_WAVE_FRAME_TRACKS)
                 .ok_or(Error::InvalidTables)?,
         )?;
+        // Props, wave zones and the scenery program are optional detail;
+        // a pack that omits them gets that feature turned off, but a
+        // present-yet-malformed section is an error.
+        let props = match tables.section(TAG_PROPS) {
+            Some(section) => parse_props(section)?,
+            None => Vec::new(),
+        };
+        let wave_zones = match tables.section(TAG_WAVE_ZONES) {
+            Some(section) => parse_wave_zones(section)?,
+            None => Vec::new(),
+        };
+        let scenery = match tables.section(TAG_SCENERY) {
+            Some(section) => Some(parse_scenery(section)?),
+            None => None,
+        };
         Ok(Self {
             holiday,
             wave_tracks,
+            props,
+            wave_zones,
+            scenery,
         })
     }
 }
@@ -1086,6 +1363,64 @@ mod tests {
             ..FileNames::default()
         };
         assert_eq!(encode_file_names(&empty), Err(Error::InvalidName));
+    }
+
+    #[test]
+    fn props_zones_and_scenery_round_trip_and_reject_malformed_sections() {
+        let v0 = [
+            PropDef { id: 3, dx: 0x10F, dy: 0x132, w: 0x48, h: 0x1D, frame_base: 3, counter: 0 },
+            PropDef { id: 6, dx: -4, dy: 0x13F, w: 0x9C, h: 0x19, frame_base: 6, counter: 1 },
+        ];
+        let v1 = [
+            PropDef { id: 0x1E, dx: 0xEA, dy: 0x143, w: 0x78, h: 0x30, frame_base: 30, counter: 0 },
+        ];
+        let encoded = encode_props(&[&v0, &v1]);
+        assert_eq!(parse_props(&encoded), Ok(vec![v0.to_vec(), v1.to_vec()]));
+        assert_eq!(parse_props(&encoded[..encoded.len() - 1]), Err(Error::InvalidTables));
+        assert_eq!(parse_props(&[2, 2, 1]), Err(Error::InvalidTables));
+
+        let zones = [WaveZone { dx: 1, dy: 2, w: 3, h: 4 }, WaveZone { dx: -1, dy: -2, w: 5, h: 6 }];
+        let encoded = encode_wave_zones(&[&zones, &zones[..1]]);
+        assert_eq!(parse_wave_zones(&encoded), Ok(vec![zones.to_vec(), zones[..1].to_vec()]));
+        assert_eq!(parse_wave_zones(&[1, 2, 0]), Err(Error::InvalidTables));
+
+        let scenery = Scenery {
+            waterline: 0x125,
+            bound: WaveZone { dx: 0, dy: 0xD6, w: 0x280, h: 0x10A },
+            ops: vec![
+                SceneryOp {
+                    variant: SCENERY_VARIANT_ANY,
+                    modes: SCENERY_MODE_LIGHT,
+                    action: SCENERY_ACTION_DRAW,
+                    id: 0x0D,
+                    gate_kind: SCENERY_GATE_FULL,
+                    flags: SCENERY_FLAG_WATERLINE,
+                    dx: 0x1BB, dy: 0x94, w: 0x16, h: 0x91,
+                },
+                SceneryOp {
+                    variant: 1,
+                    modes: SCENERY_MODE_FULL,
+                    action: SCENERY_ACTION_REFRESH,
+                    id: 0x1E,
+                    gate_kind: SCENERY_GATE_LINE,
+                    flags: SCENERY_FLAG_BOUND,
+                    dx: 0xEA, dy: 0x143, w: 0x78, h: 0x30,
+                },
+            ],
+        };
+        let encoded = encode_scenery(&scenery);
+        assert_eq!(parse_scenery(&encoded), Ok(scenery.clone()));
+        assert_eq!(parse_scenery(&encoded[..encoded.len() - 1]), Err(Error::InvalidTables));
+        assert_eq!(parse_scenery(&encoded[..20]), Err(Error::InvalidTables));
+        let mut bad_action = encoded.clone();
+        bad_action[23] = 9;
+        assert_eq!(parse_scenery(&bad_action), Err(Error::InvalidTables));
+        let mut no_mode = encoded.clone();
+        no_mode[22] = 0;
+        assert_eq!(parse_scenery(&no_mode), Err(Error::InvalidTables));
+        let mut bad_variant = encoded.clone();
+        bad_variant[21] = 3;
+        assert_eq!(parse_scenery(&bad_variant), Err(Error::InvalidTables));
     }
 
     #[test]

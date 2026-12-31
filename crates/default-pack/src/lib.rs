@@ -12,8 +12,10 @@
 extern crate alloc;
 
 use antics_assets::tables::{
-    HolidayAnchor, Recipe, SceneWipeIds, Tables, WaveFrameTracks, WipeEntry, WipeParam,
-    SCENE_COUNT, WIPE_ID_COUNT,
+    HolidayAnchor, PropDef, Recipe, SceneWipeIds, Tables, WaveFrameTracks, WipeEntry, WipeParam,
+    SceneryOp, WaveZone, SCENE_COUNT, SCENERY_ACTION_DRAW, SCENERY_ACTION_REFRESH,
+    SCENERY_FLAG_BOUND, SCENERY_FLAG_WATERLINE, SCENERY_GATE_FULL, SCENERY_GATE_LINE,
+    SCENERY_MODE_FULL, SCENERY_MODE_LIGHT, SCENERY_VARIANT_ANY, WIPE_ID_COUNT,
 };
 
 #[cfg(test)]
@@ -21,11 +23,12 @@ use alloc::string::String;
 #[cfg(test)]
 use antics_assets::tables::{
     encode_default_palette, encode_file_names, encode_gray_ramp, encode_holiday_anchors,
-    encode_option_lists, encode_recipes, encode_scene_wipes, encode_sting_sound,
-    encode_transition, encode_wave_tracks, encode_wipe_params, encode_wipe_rows, FileNames,
-    TAG_DEFAULT_PALETTE, TAG_FILE_NAMES, TAG_GRAY_RAMP, TAG_HOLIDAY_RECTS, TAG_OPTION_LISTS,
-    TAG_RECIPE_POOL, TAG_SCENE_WIPE_IDS, TAG_STING_SOUND, TAG_TRANSITION_MATRIX,
-    TAG_WAVE_FRAME_TRACKS, TAG_WIPE_PARAMS, TAG_WIPE_ROWS,
+    encode_option_lists, encode_props, encode_recipes, encode_scene_wipes, encode_scenery,
+    encode_sting_sound, encode_transition, encode_wave_tracks, encode_wave_zones,
+    encode_wipe_params, encode_wipe_rows, FileNames, Scenery, TAG_DEFAULT_PALETTE,
+    TAG_FILE_NAMES, TAG_GRAY_RAMP, TAG_HOLIDAY_RECTS, TAG_OPTION_LISTS, TAG_PROPS,
+    TAG_RECIPE_POOL, TAG_SCENE_WIPE_IDS, TAG_SCENERY, TAG_STING_SOUND, TAG_TRANSITION_MATRIX,
+    TAG_WAVE_FRAME_TRACKS, TAG_WAVE_ZONES, TAG_WIPE_PARAMS, TAG_WIPE_ROWS,
 };
 
 /// Shipped default playlist recipes: one selectable record per row. Every id
@@ -929,6 +932,60 @@ pub const DEFAULT_GRAY_RAMP: [u8; 64] = [
 ];
 
 
+/// Scene props per layout variant (id, rect, shared-frame base, counter).
+pub const DEFAULT_PROPS: [&[PropDef]; 2] = [
+    &[
+        PropDef { id: 3, dx: 0x10F, dy: 0x132, w: 0x48, h: 0x1D, frame_base: 3, counter: 0 },
+        PropDef { id: 6, dx: 0x16D, dy: 0x13F, w: 0x9C, h: 0x19, frame_base: 6, counter: 1 },
+        PropDef { id: 9, dx: 0x207, dy: 0x12F, w: 0x41, h: 0x20, frame_base: 9, counter: 2 },
+    ],
+    &[
+        PropDef { id: 0x1E, dx: 0xEA, dy: 0x143, w: 0x78, h: 0x30, frame_base: 30, counter: 0 },
+        PropDef { id: 0x21, dx: 0x170, dy: 0x164, w: 0xAB, h: 0x1C, frame_base: 33, counter: 1 },
+        PropDef { id: 0x24, dx: 0x22F, dy: 0x143, w: 0x51, h: 0x30, frame_base: 36, counter: 2 },
+        PropDef { id: 0x27, dx: 0x82, dy: 0x154, w: 0x61, h: 0x1D, frame_base: 39, counter: 0 },
+    ],
+];
+
+/// Wave-suppression zones per layout variant (scene-relative rects).
+pub const DEFAULT_WAVE_ZONES: [&[WaveZone]; 2] = [
+    &[
+        WaveZone { dx: 0x10F, dy: 0x132, w: 0x48, h: 0x1D },
+        WaveZone { dx: 0x16D, dy: 0x13F, w: 0x9C, h: 0x19 },
+        WaveZone { dx: 0x207, dy: 0x12F, w: 0x41, h: 0x20 },
+    ],
+    &[
+        WaveZone { dx: 0xEA, dy: 0x143, w: 0x78, h: 0x30 },
+        WaveZone { dx: 0x170, dy: 0x164, w: 0xAB, h: 0x1C },
+        WaveZone { dx: 0x22F, dy: 0x143, w: 0x51, h: 0x30 },
+    ],
+];
+
+/// Island waterline the light-mode trunk refresh is gated against.
+pub const DEFAULT_WATERLINE: i32 = 0x125;
+/// Bounding rect that gates the variant-specific scenery refresh ops.
+pub const DEFAULT_SCENERY_BOUND: WaveZone = WaveZone { dx: 0, dy: 0xD6, w: 0x280, h: 0x10A };
+
+/// Ordered detail-pass refresh ops: (variant, modes, action, id, gate,
+/// flags, dx, dy, w, h). Ops run in list order; per-op variant and mode
+/// filter which apply to a call.
+pub const DEFAULT_SCENERY_OPS: [SceneryOp; 14] = [
+    SceneryOp { variant: SCENERY_VARIANT_ANY, modes: SCENERY_MODE_LIGHT, action: SCENERY_ACTION_DRAW, id: 0x0D, gate_kind: SCENERY_GATE_FULL, flags: SCENERY_FLAG_WATERLINE, dx: 0x1BB, dy: 0x94, w: 0x16, h: 0x91 },
+    SceneryOp { variant: 1, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_DRAW, id: 2, gate_kind: SCENERY_GATE_FULL, flags: SCENERY_FLAG_BOUND, dx: 0x97, dy: 0x148, w: 0x39, h: 0x1E },
+    SceneryOp { variant: 1, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_REFRESH, id: 0x27, gate_kind: SCENERY_GATE_LINE, flags: SCENERY_FLAG_BOUND, dx: 0x82, dy: 0x154, w: 0x61, h: 0x1D },
+    SceneryOp { variant: SCENERY_VARIANT_ANY, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_DRAW, id: 0, gate_kind: SCENERY_GATE_FULL, flags: SCENERY_FLAG_BOUND, dx: 0x121, dy: 0x117, w: 0x117, h: 0x33 },
+    SceneryOp { variant: 1, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_DRAW, id: 1, gate_kind: SCENERY_GATE_FULL, flags: SCENERY_FLAG_BOUND, dx: 0xFA, dy: 0x12F, w: 0x17C, h: 0x45 },
+    SceneryOp { variant: 1, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_REFRESH, id: 0x1E, gate_kind: SCENERY_GATE_LINE, flags: SCENERY_FLAG_BOUND, dx: 0xEA, dy: 0x143, w: 0x78, h: 0x30 },
+    SceneryOp { variant: 1, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_REFRESH, id: 0x21, gate_kind: SCENERY_GATE_LINE, flags: SCENERY_FLAG_BOUND, dx: 0x170, dy: 0x164, w: 0xAB, h: 0x1C },
+    SceneryOp { variant: 1, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_REFRESH, id: 0x24, gate_kind: SCENERY_GATE_LINE, flags: SCENERY_FLAG_BOUND, dx: 0x22F, dy: 0x143, w: 0x51, h: 0x30 },
+    SceneryOp { variant: 0, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_REFRESH, id: 3, gate_kind: SCENERY_GATE_LINE, flags: SCENERY_FLAG_BOUND, dx: 0x10F, dy: 0x132, w: 0x48, h: 0x1D },
+    SceneryOp { variant: 0, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_REFRESH, id: 6, gate_kind: SCENERY_GATE_LINE, flags: SCENERY_FLAG_BOUND, dx: 0x16D, dy: 0x13F, w: 0x9C, h: 0x19 },
+    SceneryOp { variant: 0, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_REFRESH, id: 9, gate_kind: SCENERY_GATE_LINE, flags: SCENERY_FLAG_BOUND, dx: 0x207, dy: 0x12F, w: 0x41, h: 0x20 },
+    SceneryOp { variant: SCENERY_VARIANT_ANY, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_DRAW, id: 0x0D, gate_kind: SCENERY_GATE_FULL, flags: 0, dx: 0x1BB, dy: 0x94, w: 0x16, h: 0x91 },
+    SceneryOp { variant: SCENERY_VARIANT_ANY, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_DRAW, id: 0x0C, gate_kind: SCENERY_GATE_FULL, flags: 0, dx: 0x16E, dy: 0x7A, w: 0x94, h: 0x45 },
+    SceneryOp { variant: SCENERY_VARIANT_ANY, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_DRAW, id: 0x0E, gate_kind: SCENERY_GATE_FULL, flags: 0, dx: 0x18D, dy: 0x117, w: 0x68, h: 0x26 },
+];
+
 /// The default pack's content tables: the pinned `ATBL` wire image, decoded.
 /// It carries every shipped section except the gag registry (derived by the
 /// runtime from the pack's `.ADS` records) and the backdrop movie role
@@ -964,6 +1021,16 @@ fn tables_from_constants() -> Tables {
     );
     tables.set_section(TAG_DEFAULT_PALETTE, encode_default_palette(&DEFAULT_PALETTE));
     tables.set_section(TAG_STING_SOUND, encode_sting_sound(DEFAULT_STING_SOUND));
+    tables.set_section(TAG_PROPS, encode_props(&DEFAULT_PROPS));
+    tables.set_section(TAG_WAVE_ZONES, encode_wave_zones(&DEFAULT_WAVE_ZONES));
+    tables.set_section(
+        TAG_SCENERY,
+        encode_scenery(&Scenery {
+            waterline: DEFAULT_WATERLINE,
+            bound: DEFAULT_SCENERY_BOUND,
+            ops: DEFAULT_SCENERY_OPS.to_vec(),
+        }),
+    );
     tables.set_section(TAG_GRAY_RAMP, encode_gray_ramp(&DEFAULT_GRAY_RAMP));
     let names = FileNames {
         palette: Some(String::from("JOHNCAST.PAL")),

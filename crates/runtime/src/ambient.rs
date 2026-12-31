@@ -17,7 +17,10 @@ use crate::render::{
 use crate::rng::Rng;
 use crate::settings::Settings;
 use crate::time::Master;
-use antics_assets::tables::AmbientTables;
+use antics_assets::tables::{
+    AmbientTables, SCENERY_ACTION_REFRESH, SCENERY_FLAG_BOUND, SCENERY_FLAG_WATERLINE,
+    SCENERY_GATE_LINE, SCENERY_MODE_FULL, SCENERY_MODE_LIGHT, SCENERY_VARIANT_ANY,
+};
 
 pub const WAVE_SLOTS: usize = 30;
 pub const DRIFTER_SLOTS: usize = 15;
@@ -155,140 +158,6 @@ pub enum SceneBuildOutcome {
     /// Scene composed; carries the layout snapshot.
     Built(SceneLayout),
 }
-
-/// A static prop: placement relative to the scene origin, the shared
-/// frame base, and which `prop_frames` counter animates it.
-#[derive(Copy, Clone, Debug)]
-struct PropDef {
-    id: u8,
-    dx: i32,
-    dy: i32,
-    w: i32,
-    h: i32,
-    frame_base: usize,
-    counter: usize,
-}
-
-/// Prop tables per layout variant.
-const PROPS_VARIANT0: [PropDef; 3] = [
-    PropDef {
-        id: 3,
-        dx: 0x10F,
-        dy: 0x132,
-        w: 0x48,
-        h: 0x1D,
-        frame_base: 3,
-        counter: 0,
-    },
-    PropDef {
-        id: 6,
-        dx: 0x16D,
-        dy: 0x13F,
-        w: 0x9C,
-        h: 0x19,
-        frame_base: 6,
-        counter: 1,
-    },
-    PropDef {
-        id: 9,
-        dx: 0x207,
-        dy: 0x12F,
-        w: 0x41,
-        h: 0x20,
-        frame_base: 9,
-        counter: 2,
-    },
-];
-
-const PROPS_VARIANT1: [PropDef; 4] = [
-    PropDef {
-        id: 0x1E,
-        dx: 0xEA,
-        dy: 0x143,
-        w: 0x78,
-        h: 0x30,
-        frame_base: 30,
-        counter: 0,
-    },
-    PropDef {
-        id: 0x21,
-        dx: 0x170,
-        dy: 0x164,
-        w: 0xAB,
-        h: 0x1C,
-        frame_base: 33,
-        counter: 1,
-    },
-    PropDef {
-        id: 0x24,
-        dx: 0x22F,
-        dy: 0x143,
-        w: 0x51,
-        h: 0x30,
-        frame_base: 36,
-        counter: 2,
-    },
-    PropDef {
-        id: 0x27,
-        dx: 0x82,
-        dy: 0x154,
-        w: 0x61,
-        h: 0x1D,
-        frame_base: 39,
-        counter: 0,
-    },
-];
-
-/// Scenery rect that suppresses wave sprites fully contained in it.
-struct WaveZone {
-    dx: i32,
-    dy: i32,
-    w: i32,
-    h: i32,
-}
-
-/// Suppression zones per layout variant.
-const WAVE_ZONES_VARIANT0: [WaveZone; 3] = [
-    WaveZone {
-        dx: 0x10F,
-        dy: 0x132,
-        w: 0x48,
-        h: 0x1D,
-    },
-    WaveZone {
-        dx: 0x16D,
-        dy: 0x13F,
-        w: 0x9C,
-        h: 0x19,
-    },
-    WaveZone {
-        dx: 0x207,
-        dy: 0x12F,
-        w: 0x41,
-        h: 0x20,
-    },
-];
-
-const WAVE_ZONES_VARIANT1: [WaveZone; 3] = [
-    WaveZone {
-        dx: 0xEA,
-        dy: 0x143,
-        w: 0x78,
-        h: 0x30,
-    },
-    WaveZone {
-        dx: 0x170,
-        dy: 0x164,
-        w: 0xAB,
-        h: 0x1C,
-    },
-    WaveZone {
-        dx: 0x22F,
-        dy: 0x143,
-        w: 0x51,
-        h: 0x30,
-    },
-];
 
 /// Ambient scene state: scene modes and origins, wave/drifter slots,
 /// per-kind budgets, and prop animation counters.
@@ -1280,11 +1149,13 @@ impl Ambient {
                         frame.width as i32,
                         frame.height as i32,
                     );
-                    let zones = if variant == 1 {
-                        &WAVE_ZONES_VARIANT1[..]
-                    } else {
-                        &WAVE_ZONES_VARIANT0[..]
-                    };
+                    let zones = self
+                        .tables
+                        .wave_zones
+                        .get(variant as usize)
+                        .or_else(|| self.tables.wave_zones.first())
+                        .map(|v| v.as_slice())
+                        .unwrap_or(&[]);
                     let suppressed = zones.iter().any(|zone| {
                         rect_relation(
                             rect.x,
@@ -1517,21 +1388,23 @@ impl Ambient {
             redraw_all = true;
         }
         let variant = self.modes.layout_variant.unwrap_or(0) & 1;
-        let defs = if variant == 1 {
-            &PROPS_VARIANT1[..]
-        } else {
-            &PROPS_VARIANT0[..]
-        };
+        let defs = self
+            .tables
+            .props
+            .get(variant as usize)
+            .or_else(|| self.tables.props.first())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
         let origin = self.scene_origin;
-        for prop in defs {
+        for prop in defs.iter() {
             let x = origin.0 + prop.dx;
             let y = origin.1 + prop.dy;
             let rect = Rect::new(x, y, prop.w, prop.h);
             if !(force_draw || redraw_all || covered(render, rect)) {
                 continue;
             }
-            let counter = self.prop_frames[prop.counter.min(2)] as usize;
-            let Some(frame) = assets.shared.frames.get(prop.frame_base + counter) else {
+            let counter = self.prop_frames[prop.counter.min(2) as usize] as usize;
+            let Some(frame) = assets.shared.frames.get(prop.frame_base as usize + counter) else {
                 continue;
             };
             let _ = blit_raw(render, dest, frame, x, y, BlitFlags::default());
@@ -1682,15 +1555,6 @@ fn draw_shared_raw(
     }
 }
 
-fn find_prop(variant: u8, id: u8) -> Option<PropDef> {
-    let defs = if variant == 1 {
-        &PROPS_VARIANT1[..]
-    } else {
-        &PROPS_VARIANT0[..]
-    };
-    defs.iter().find(|prop| prop.id == id).copied()
-}
-
 /// Redraws one prop at its current animation counter.
 fn refresh_prop_raw(
     ambient: &Ambient,
@@ -1700,11 +1564,18 @@ fn refresh_prop_raw(
     variant: u8,
     id: u8,
 ) {
-    let Some(prop) = find_prop(variant, id) else {
+    let prop = ambient
+        .tables
+        .props
+        .get(variant as usize)
+        .or_else(|| ambient.tables.props.first())
+        .and_then(|defs| defs.iter().find(|prop| prop.id == id))
+        .copied();
+    let Some(prop) = prop else {
         return;
     };
-    let counter = ambient.prop_frames[prop.counter.min(2)] as usize;
-    let Some(frame) = assets.shared.frames.get(prop.frame_base + counter) else {
+    let counter = ambient.prop_frames[prop.counter.min(2) as usize] as usize;
+    let Some(frame) = assets.shared.frames.get(prop.frame_base as usize + counter) else {
         return;
     };
     let x = ambient.scene_origin.0 + prop.dx;
@@ -1714,7 +1585,8 @@ fn refresh_prop_raw(
 
 /// Clipped refresh of the scenery and prop frames overlapping `rect`.
 /// `effect_mode` enables the fuller variant-specific refresh; without
-/// it only the trunk overlap above the waterline is redrawn.
+/// it only the trunk overlap above the waterline is redrawn. The ops,
+/// gates and their applicability all come from the pack's scenery program.
 fn detail_pass(
     ambient: &Ambient,
     assets: &AmbientAssets,
@@ -1735,246 +1607,62 @@ fn detail_pass(
     );
     let origin = ambient.scene_origin;
     let variant = ambient.modes.layout_variant.unwrap_or(0) & 1;
-    if !effect_mode {
-        if rect.y.saturating_add(rect.h) < origin.1 + 0x125
-            && rect_relation(
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                origin.0 + 0x1BB,
-                origin.1 + 0x94,
-                0x16,
-                0x91,
-            ) != 0
-        {
-            draw_shared_raw(
-                render,
-                dest,
-                assets,
-                0x0D,
-                origin.0 + 0x1BB,
-                origin.1 + 0x94,
-            );
-        }
+    let mode_bit = if effect_mode {
+        SCENERY_MODE_FULL
     } else {
-        if rect_relation(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            origin.0,
-            origin.1 + 0xD6,
-            0x280,
-            0x10A,
-        ) != 0
-        {
-            if variant == 1 {
-                if rect_relation(
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    origin.0 + 0x97,
-                    origin.1 + 0x148,
-                    0x39,
-                    0x1E,
-                ) != 0
-                {
-                    draw_shared_raw(render, dest, assets, 2, origin.0 + 0x97, origin.1 + 0x148);
-                }
-                if rect_relation(
-                    rect.x,
-                    rect.y.saturating_add(rect.h),
-                    rect.w,
-                    1,
-                    origin.0 + 0x82,
-                    origin.1 + 0x154,
-                    0x61,
-                    0x1D,
-                ) != 0
-                {
-                    refresh_prop_raw(ambient, assets, render, dest, variant, 0x27);
-                }
-                if rect_relation(
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    origin.0 + 0x121,
-                    origin.1 + 0x117,
-                    0x117,
-                    0x33,
-                ) != 0
-                {
-                    draw_shared_raw(render, dest, assets, 0, origin.0 + 0x121, origin.1 + 0x117);
-                }
-                if rect_relation(
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    origin.0 + 0xFA,
-                    origin.1 + 0x12F,
-                    0x17C,
-                    0x45,
-                ) != 0
-                {
-                    draw_shared_raw(render, dest, assets, 1, origin.0 + 0xFA, origin.1 + 0x12F);
-                }
-                if rect_relation(
-                    rect.x,
-                    rect.y.saturating_add(rect.h),
-                    rect.w,
-                    1,
-                    origin.0 + 0xEA,
-                    origin.1 + 0x143,
-                    0x78,
-                    0x30,
-                ) != 0
-                {
-                    refresh_prop_raw(ambient, assets, render, dest, variant, 0x1E);
-                }
-                if rect_relation(
-                    rect.x,
-                    rect.y.saturating_add(rect.h),
-                    rect.w,
-                    1,
-                    origin.0 + 0x170,
-                    origin.1 + 0x164,
-                    0xAB,
-                    0x1C,
-                ) != 0
-                {
-                    refresh_prop_raw(ambient, assets, render, dest, variant, 0x21);
-                }
-                if rect_relation(
-                    rect.x,
-                    rect.y.saturating_add(rect.h),
-                    rect.w,
-                    1,
-                    origin.0 + 0x22F,
-                    origin.1 + 0x143,
-                    0x51,
-                    0x30,
-                ) != 0
-                {
-                    refresh_prop_raw(ambient, assets, render, dest, variant, 0x24);
-                }
-            } else {
-                if rect_relation(
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    origin.0 + 0x121,
-                    origin.1 + 0x117,
-                    0x117,
-                    0x33,
-                ) != 0
-                {
-                    draw_shared_raw(render, dest, assets, 0, origin.0 + 0x121, origin.1 + 0x117);
-                }
-                if rect_relation(
-                    rect.x,
-                    rect.y.saturating_add(rect.h),
-                    rect.w,
-                    1,
-                    origin.0 + 0x10F,
-                    origin.1 + 0x132,
-                    0x48,
-                    0x1D,
-                ) != 0
-                {
-                    refresh_prop_raw(ambient, assets, render, dest, variant, 3);
-                }
-                if rect_relation(
-                    rect.x,
-                    rect.y.saturating_add(rect.h),
-                    rect.w,
-                    1,
-                    origin.0 + 0x16D,
-                    origin.1 + 0x13F,
-                    0x9C,
-                    0x19,
-                ) != 0
-                {
-                    refresh_prop_raw(ambient, assets, render, dest, variant, 6);
-                }
-                if rect_relation(
-                    rect.x,
-                    rect.y.saturating_add(rect.h),
-                    rect.w,
-                    1,
-                    origin.0 + 0x207,
-                    origin.1 + 0x12F,
-                    0x41,
-                    0x20,
-                ) != 0
-                {
-                    refresh_prop_raw(ambient, assets, render, dest, variant, 9);
-                }
+        SCENERY_MODE_LIGHT
+    };
+    if let Some(scenery) = ambient.tables.scenery.as_ref() {
+        for op in scenery.ops.iter() {
+            if op.modes & mode_bit == 0 {
+                continue;
             }
-        }
-        if rect_relation(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            origin.0 + 0x1BB,
-            origin.1 + 0x94,
-            0x16,
-            0x91,
-        ) != 0
-        {
-            draw_shared_raw(
-                render,
-                dest,
-                assets,
-                0x0D,
-                origin.0 + 0x1BB,
-                origin.1 + 0x94,
-            );
-        }
-        if rect_relation(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            origin.0 + 0x16E,
-            origin.1 + 0x7A,
-            0x94,
-            0x45,
-        ) != 0
-        {
-            draw_shared_raw(
-                render,
-                dest,
-                assets,
-                0x0C,
-                origin.0 + 0x16E,
-                origin.1 + 0x7A,
-            );
-        }
-        if rect_relation(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            origin.0 + 0x18D,
-            origin.1 + 0x117,
-            0x68,
-            0x26,
-        ) != 0
-        {
-            draw_shared_raw(
-                render,
-                dest,
-                assets,
-                0x0E,
-                origin.0 + 0x18D,
-                origin.1 + 0x117,
-            );
+            if op.variant != SCENERY_VARIANT_ANY && op.variant != variant {
+                continue;
+            }
+            if op.flags & SCENERY_FLAG_BOUND != 0
+                && rect_relation(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    origin.0 + scenery.bound.dx,
+                    origin.1 + scenery.bound.dy,
+                    scenery.bound.w,
+                    scenery.bound.h,
+                ) == 0
+            {
+                continue;
+            }
+            if op.flags & SCENERY_FLAG_WATERLINE != 0
+                && rect.y.saturating_add(rect.h) >= origin.1 + scenery.waterline
+            {
+                continue;
+            }
+            let gate_x = origin.0 + op.dx;
+            let gate_y = origin.1 + op.dy;
+            let relation = if op.gate_kind == SCENERY_GATE_LINE {
+                rect_relation(
+                    rect.x,
+                    rect.y.saturating_add(rect.h),
+                    rect.w,
+                    1,
+                    gate_x,
+                    gate_y,
+                    op.w,
+                    op.h,
+                )
+            } else {
+                rect_relation(rect.x, rect.y, rect.w, rect.h, gate_x, gate_y, op.w, op.h)
+            };
+            if relation == 0 {
+                continue;
+            }
+            if op.action == SCENERY_ACTION_REFRESH {
+                refresh_prop_raw(ambient, assets, render, dest, variant, op.id);
+            } else {
+                draw_shared_raw(render, dest, assets, op.id as usize, gate_x, gate_y);
+            }
         }
     }
     render.clip = saved_clip;
@@ -2094,6 +1782,59 @@ mod tests {
                 assert_eq!(shown[(rect.y as usize - 1) * 640 + rect.x as usize], 15);
             }
         }
+    }
+
+    fn fnv_fold(seed: u64, bytes: &[u8]) -> u64 {
+        let mut hash = seed;
+        for &byte in bytes {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x1000_0000_1b3);
+        }
+        hash
+    }
+
+    /// Characterization gate for the scenery refresh pass: locks the exact
+    /// pixels `detail_at` paints across a grid of rects for both layout
+    /// variants and both effect modes, so moving that pass's content into
+    /// tables cannot silently change rendering.
+    #[test]
+    fn detail_pass_output_is_characterized() {
+        let archive = archive();
+        let mut ambient = ambient_with_archive(&archive, false);
+        ambient.scene_origin = (0, 0);
+        ambient.prop_frames = [0, 1, 2];
+        let xs = [
+            0x70, 0x90, 0xb0, 0xd0, 0xf0, 0x110, 0x130, 0x150, 0x170, 0x190, 0x1b0, 0x1d0, 0x1f0,
+            0x210, 0x230,
+        ];
+        let ys = [0x60, 0x90, 0xc0, 0xf0, 0x120, 0x150];
+        let sizes = [(0x20, 0x18), (0x10, 0x10)];
+        let mut grouped: Vec<u64> = Vec::new();
+        for variant in [0u8, 1u8] {
+            ambient.modes.layout_variant = Some(variant);
+            for effect in [false, true] {
+                let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+                for &x in &xs {
+                    for &y in &ys {
+                        for &(w, h) in &sizes {
+                            let mut render = Render::new(640, 480);
+                            render.buffers.get_mut(BufferId::Shown).fill(3);
+                            let rect = Rect::new(x, y, w, h);
+                            ambient.detail_at(&mut render, BufferId::Shown, rect, effect);
+                            acc = fnv_fold(acc, render.buffers.get(BufferId::Shown));
+                        }
+                    }
+                }
+                grouped.push(acc);
+            }
+        }
+        let expected: Vec<u64> = vec![
+            1530758231584212620,
+            5876719992138520116,
+            1530758231584212620,
+            6676694582173422980,
+        ];
+        assert_eq!(grouped, expected);
     }
 
     fn build_from_preloaded(
