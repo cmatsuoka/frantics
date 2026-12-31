@@ -41,7 +41,9 @@ pub struct SceneNames {
 }
 
 /// Resolves the engine's names from the pack: manifest roles first, then
-/// the `FILR`/`BMOV` sections, then the unique-`.PAL` assignment rule.
+/// the `FILR`/`BMOV` sections, then the unique-`.PAL` assignment rule when
+/// neither manifest nor `FILR` declares a palette name. A declared name is
+/// authoritative and fails at load time when no record carries it.
 pub fn resolve(tables: &Tables, source: &dyn AssetSource) -> Result<SceneNames, Error> {
     let manifest = match source.load(VIN_RECORD) {
         Some(payload) => Some(vin::manifest(payload)?),
@@ -157,8 +159,15 @@ fn expand(pattern: &[u8], records: &[String]) -> Vec<String> {
         .filter(|record| vin::matches(pattern, record.as_bytes()))
         .cloned()
         .collect();
-    matches.sort();
+    matches.sort_by(|a, b| compare_names(a, b));
     matches
+}
+
+fn compare_names(a: &str, b: &str) -> core::cmp::Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_uppercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_uppercase()))
+        .then_with(|| a.cmp(b))
 }
 
 /// Replaces `name` with the matching archive record's spelling, or keeps
@@ -539,6 +548,23 @@ mod tests {
         assert_eq!(names.palette, "MYOTHER.PAL");
         assert_eq!(names.day, vec![String::from("DAY01.SCR")]);
         assert_eq!(names.night, "NIGHTX.SCR");
+    }
+
+    #[test]
+    fn expand_sorts_case_insensitively() {
+        let records = vec![
+            String::from("b.mov"),
+            String::from("A.MOV"),
+            String::from("C.mov"),
+        ];
+        assert_eq!(
+            expand(b"*.mov", &records),
+            vec![
+                String::from("A.MOV"),
+                String::from("b.mov"),
+                String::from("C.mov"),
+            ]
+        );
     }
 
     #[test]

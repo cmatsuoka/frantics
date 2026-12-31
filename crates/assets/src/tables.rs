@@ -719,8 +719,9 @@ pub fn parse_file_names(section: &[u8]) -> Result<FileNames, Error> {
 }
 
 /// Encodes the file-names section: seven length-prefixed names in slot
-/// order, a zero length marking an absent slot. A name longer than 255
-/// bytes is [`Error::InvalidName`] rather than a truncated one.
+/// order, a zero length marking an absent slot. An empty or longer-than-255
+/// byte name is [`Error::InvalidName`] rather than an ambiguous/truncated
+/// slot.
 pub fn encode_file_names(names: &FileNames) -> Result<Vec<u8>, Error> {
     let slots = [
         &names.palette,
@@ -735,6 +736,9 @@ pub fn encode_file_names(names: &FileNames) -> Result<Vec<u8>, Error> {
     for slot in slots {
         match slot {
             Some(name) => {
+                if name.is_empty() {
+                    return Err(Error::InvalidName);
+                }
                 let bytes = name.as_bytes();
                 let len = u8::try_from(bytes.len()).map_err(|_| Error::InvalidName)?;
                 out.push(len);
@@ -1056,5 +1060,10 @@ mod tests {
             ..FileNames::default()
         };
         assert_eq!(encode_file_names(&overlong), Err(Error::InvalidName));
+        let empty = FileNames {
+            intro: Some(String::new()),
+            ..FileNames::default()
+        };
+        assert_eq!(encode_file_names(&empty), Err(Error::InvalidName));
     }
 }
