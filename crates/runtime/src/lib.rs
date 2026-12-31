@@ -42,6 +42,10 @@ mod corpus;
 mod visual;
 
 #[cfg(test)]
+#[path = "../../../test-support/grep_gate.rs"]
+mod grep_gate;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
