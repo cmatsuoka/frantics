@@ -9,6 +9,7 @@
 use core::cell::UnsafeCell;
 use core::slice;
 
+use alloc_lib::boxed::Box;
 use alloc_lib::string::String;
 use alloc_lib::vec::Vec;
 use antics_assets::archive::Archive;
@@ -117,14 +118,21 @@ fn runtime_code(error: RuntimeError) -> i32 {
 
 /// Single-threaded wasm global state; `UnsafeCell` avoids `static mut`
 /// borrow rules while keeping the host-facing accessor simple.
-struct SyncState(UnsafeCell<Option<PreviewState>>);
+struct SyncState(UnsafeCell<Option<Box<PreviewState>>>);
 
 unsafe impl Sync for SyncState {}
 
 static STATE: SyncState = SyncState(UnsafeCell::new(None));
 
-fn state() -> &'static mut Option<PreviewState> {
+/// Raw state slot (absent until the first archive upload).
+fn state_slot() -> &'static mut Option<Box<PreviewState>> {
     unsafe { &mut *STATE.0.get() }
+}
+
+/// Live state, if initialized. The runtime lives on the heap so the
+/// module's static data does not preallocate it.
+fn state() -> Option<&'static mut PreviewState> {
+    state_slot().as_deref_mut()
 }
 
 /// Borrow `len` bytes at a wasm linear-memory address supplied by JS.
@@ -155,7 +163,7 @@ unsafe fn input_name<'a>(pointer: u32, len: u32) -> Result<&'a str, i32> {
 /// Drop all preview state and release its allocations.
 #[no_mangle]
 pub extern "C" fn antics_reset() {
-    *state() = None;
+    *state_slot() = None;
 }
 
 /// Parse `map`/`data`, install the archive, and construct the runtime.
@@ -183,7 +191,7 @@ pub extern "C" fn antics_set_archive(
         Ok(runtime) => runtime,
         Err(_) => return ERR_FORMAT,
     };
-    *state() = Some(PreviewState {
+    *state_slot() = Some(Box::new(PreviewState {
         archive,
         runtime,
         date: Date::new(2000, 1, 1),
@@ -195,7 +203,7 @@ pub extern "C" fn antics_set_archive(
         debug_staging: Vec::new(),
         names_staging: Vec::new(),
         settings_staging: [0; SETTINGS_SLOTS],
-    });
+    }));
     0
 }
 
@@ -208,7 +216,7 @@ pub extern "C" fn antics_set_default_tables(ptr: u32, len: u32) -> i32 {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
-    let Some(state) = state().as_mut() else {
+    let Some(state) = state() else {
         return ERR_NOT_INIT;
     };
     state.default_tables = Some(bytes.to_vec());
@@ -224,7 +232,7 @@ pub extern "C" fn antics_set_tables(ptr: u32, len: u32) -> i32 {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
-    let Some(state) = state().as_mut() else {
+    let Some(state) = state() else {
         return ERR_NOT_INIT;
     };
     state.tables = Some(bytes.to_vec());
@@ -243,7 +251,7 @@ pub extern "C" fn antics_set_wave(id: u32, ptr: u32, len: u32) -> i32 {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
-    let Some(state) = state().as_mut() else {
+    let Some(state) = state() else {
         return ERR_NOT_INIT;
     };
     state.waves[id as usize - 1] = bytes.to_vec();
@@ -253,7 +261,7 @@ pub extern "C" fn antics_set_wave(id: u32, ptr: u32, len: u32) -> i32 {
 /// Pop the oldest queued sound id; -1 when the queue is empty.
 #[no_mangle]
 pub extern "C" fn antics_sound_pop() -> i32 {
-    let Some(state) = state().as_mut() else {
+    let Some(state) = state() else {
         return -1;
     };
     match state.runtime.sounds_mut().pop() {
@@ -267,7 +275,7 @@ pub extern "C" fn antics_sound_pop() -> i32 {
 /// Rebuilds on every call; read it before issuing another ABI call.
 #[no_mangle]
 pub extern "C" fn antics_settings_ptr() -> u32 {
-    let Some(state) = state().as_mut() else {
+    let Some(state) = state() else {
         return 0;
     };
     let settings = state.runtime.settings();
@@ -296,7 +304,7 @@ pub extern "C" fn antics_init(
     hour: u8,
     minute: u8,
 ) -> i32 {
-    let Some(state) = state().as_mut() else {
+    let Some(state) = state() else {
         return ERR_NOT_INIT;
     };
     state.date = Date::new(year, month, day);
@@ -357,7 +365,7 @@ pub extern "C" fn antics_init(
 /// set with the absolute error code in the low bits.
 #[no_mangle]
 pub extern "C" fn antics_tick(now_ms: u32) -> u32 {
-    let Some(state) = state().as_mut() else {
+    let Some(state) = state() else {
         return 0;
     };
     let PreviewState {
@@ -391,7 +399,7 @@ pub extern "C" fn antics_load_palette(name_ptr: u32, name_len: u32) -> i32 {
         Ok(name) => name,
         Err(code) => return code,
     };
-    let Some(state) = state().as_mut() else {
+    let Some(state) = state() else {
         return ERR_NOT_INIT;
     };
     let Some(record) = state.archive.get(name) else {
@@ -416,7 +424,7 @@ pub extern "C" fn antics_draw_scr(name_ptr: u32, name_len: u32) -> i32 {
         Ok(name) => name,
         Err(code) => return code,
     };
-    let Some(state) = state().as_mut() else {
+    let Some(state) = state() else {
         return ERR_NOT_INIT;
     };
     let Some(record) = state.archive.get(name) else {
@@ -454,7 +462,7 @@ pub extern "C" fn antics_draw_scr(name_ptr: u32, name_len: u32) -> i32 {
 /// Pointer to the indexed 640×480 framebuffer (0 before archive setup).
 #[no_mangle]
 pub extern "C" fn antics_fb_ptr() -> u32 {
-    match state().as_ref() {
+    match state() {
         Some(state) => state.runtime.framebuffer().pixels.as_ptr() as u32,
         None => 0,
     }
@@ -475,7 +483,7 @@ pub extern "C" fn antics_fb_height() -> u16 {
 /// Pointer to 16×3 expanded RGB8 palette bytes.
 #[no_mangle]
 pub extern "C" fn antics_palette_ptr() -> u32 {
-    match state().as_ref() {
+    match state() {
         Some(state) => state.runtime.framebuffer().palette.as_ptr() as u32,
         None => 0,
     }
@@ -484,7 +492,7 @@ pub extern "C" fn antics_palette_ptr() -> u32 {
 /// Number of pending dirty rectangles.
 #[no_mangle]
 pub extern "C" fn antics_dirty_count() -> u32 {
-    match state().as_ref() {
+    match state() {
         Some(state) => state.runtime.framebuffer().dirty.len() as u32,
         None => 0,
     }
@@ -494,7 +502,7 @@ pub extern "C" fn antics_dirty_count() -> u32 {
 /// w, h]`; rebuilt on every call from the runtime's rectangle list.
 #[no_mangle]
 pub extern "C" fn antics_dirty_ptr() -> u32 {
-    let Some(state) = state().as_mut() else {
+    let Some(state) = state() else {
         return 0;
     };
     state.dirty_staging.clear();
@@ -510,7 +518,7 @@ pub extern "C" fn antics_dirty_ptr() -> u32 {
 /// Clear pending dirty rectangles after the host has presented them.
 #[no_mangle]
 pub extern "C" fn antics_dirty_clear() {
-    if let Some(state) = state().as_mut() {
+    if let Some(state) = state() {
         state.runtime.framebuffer_mut().dirty_clear();
     }
 }
@@ -521,7 +529,7 @@ pub extern "C" fn antics_dirty_clear() {
 /// counter, cooldown, wipe sprite active, rebuild count, step count.
 #[no_mangle]
 pub extern "C" fn antics_debug_ptr() -> u32 {
-    let Some(state) = state().as_mut() else {
+    let Some(state) = state() else {
         return 0;
     };
     let runtime = &state.runtime;
@@ -552,7 +560,7 @@ pub extern "C" fn antics_debug_ptr() -> u32 {
 /// every call; read it before issuing another ABI call.
 #[no_mangle]
 pub extern "C" fn antics_names_ptr() -> u32 {
-    let Some(state) = state().as_mut() else {
+    let Some(state) = state() else {
         return 0;
     };
     state.names_staging.clear();
@@ -565,7 +573,7 @@ pub extern "C" fn antics_names_ptr() -> u32 {
 /// Length in bytes of the buffer returned by [`antics_names_ptr`].
 #[no_mangle]
 pub extern "C" fn antics_names_len() -> u32 {
-    match state().as_ref() {
+    match state() {
         Some(state) => state.names_staging.len() as u32,
         None => 0,
     }
