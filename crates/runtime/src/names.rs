@@ -31,8 +31,8 @@ pub struct SceneNames {
     pub night: String,
     /// Shared frame/object table bitmap (`.BMP`).
     pub shared: String,
-    /// Shore-foam table bitmap (`.BMP`), absent when the pack declares none.
-    pub foam: Option<String>,
+    /// Day-overlay animation bitmap (`.BMP`), absent when the pack declares none.
+    pub day_overlay: Option<String>,
     /// Holiday overlay sprite bitmap (`.BMP`), absent when the pack declares none.
     pub holiday: Option<String>,
     /// Clouds bitmap (`.BMP`), absent when the pack declares none
@@ -90,9 +90,9 @@ pub fn resolve(tables: &Tables, source: &dyn AssetSource) -> Result<SceneNames, 
         files.as_ref().and_then(|f| f.holiday.as_deref()),
         &records,
     );
-    let foam = literal(
-        manifest.as_ref().and_then(|m| m.foam.as_deref()),
-        files.as_ref().and_then(|f| f.foam.as_deref()),
+    let day_overlay = literal(
+        manifest.as_ref().and_then(|m| m.day_overlay.as_deref()),
+        files.as_ref().and_then(|f| f.day_overlay.as_deref()),
         &records,
     );
     let clouds = literal(
@@ -127,7 +127,7 @@ pub fn resolve(tables: &Tables, source: &dyn AssetSource) -> Result<SceneNames, 
         day,
         night,
         shared,
-        foam,
+        day_overlay,
         holiday,
         clouds,
     })
@@ -296,7 +296,7 @@ mod tests {
         );
         assert_eq!(names.night, "NIGHT.SCR");
         assert_eq!(names.shared, "BACKGRND.BMP");
-        assert_eq!(names.foam.as_deref(), Some("MRAFT.BMP"));
+        assert_eq!(names.day_overlay.as_deref(), Some("MRAFT.BMP"));
         assert_eq!(names.holiday.as_deref(), Some("HOLIDAY.BMP"));
         assert_eq!(names.clouds.as_deref(), Some("CLOUDS.BMP"));
     }
@@ -313,7 +313,7 @@ mod tests {
             "myclouds.bmp",
             "myholiday.bmp",
             "*.ads",
-            "myfoam.bmp",
+            "myoverlay.bmp",
         ]);
         let source = MapSource::new(&[
             ("FILES.VIN", manifest),
@@ -324,7 +324,7 @@ mod tests {
             ("DAY00.SCR", Vec::new()),
             ("NIGHTX.SCR", Vec::new()),
             ("MYSHARED.BMP", Vec::new()),
-            ("MYFOAM.BMP", Vec::new()),
+            ("MYOVERLAY.BMP", Vec::new()),
             ("MYHOLIDAY.BMP", Vec::new()),
             ("MYCLOUDS.BMP", Vec::new()),
         ]);
@@ -338,7 +338,7 @@ mod tests {
         );
         assert_eq!(names.night, "NIGHTX.SCR");
         assert_eq!(names.shared, "MYSHARED.BMP");
-        assert_eq!(names.foam.as_deref(), Some("MYFOAM.BMP"));
+        assert_eq!(names.day_overlay.as_deref(), Some("MYOVERLAY.BMP"));
         assert_eq!(names.holiday.as_deref(), Some("MYHOLIDAY.BMP"));
         assert_eq!(names.clouds.as_deref(), Some("MYCLOUDS.BMP"));
     }
@@ -367,11 +367,11 @@ mod tests {
         assert_eq!(names.palette, "JOHNCAST.PAL");
         assert_eq!(names.day, vec![String::from("A.SCR"); 3]);
         assert_eq!(names.night, "B.SCR");
-        assert_eq!(names.foam.as_deref(), Some("MRAFT.BMP"));
+        assert_eq!(names.day_overlay.as_deref(), Some("MRAFT.BMP"));
     }
 
     #[test]
-    fn manifest_foam_line_beats_the_table_fallback() {
+    fn manifest_day_overlay_line_beats_the_table_fallback() {
         let manifest = manifest_payload(&[
             "intro.scr",
             "johncast.pal",
@@ -382,7 +382,7 @@ mod tests {
             "clouds.bmp",
             "holiday.bmp",
             "*.ads",
-            "customfoam.bmp",
+            "customoverlay.bmp",
         ]);
         let source = MapSource::new(&[
             ("FILES.VIN", manifest),
@@ -392,12 +392,12 @@ mod tests {
             ("OCEAN00.SCR", Vec::new()),
             ("NIGHT.SCR", Vec::new()),
             ("BACKGRND.BMP", Vec::new()),
-            ("CUSTOMFOAM.BMP", Vec::new()),
+            ("CUSTOMOVERLAY.BMP", Vec::new()),
             ("HOLIDAY.BMP", Vec::new()),
             ("CLOUDS.BMP", Vec::new()),
         ]);
         let names = resolve(&antics_default_pack::tables(), &source).unwrap();
-        assert_eq!(names.foam.as_deref(), Some("CUSTOMFOAM.BMP"));
+        assert_eq!(names.day_overlay.as_deref(), Some("CUSTOMOVERLAY.BMP"));
     }
 
     #[test]
@@ -419,7 +419,7 @@ mod tests {
             intro: Some(String::from("INTRO.SCR")),
             walk_objects: Some(String::from("JOHNWALK.BMP")),
             shared: Some(String::from("BACKGRND.BMP")),
-            foam: Some(String::from("MRAFT.BMP")),
+            day_overlay: Some(String::from("MRAFT.BMP")),
             holiday: Some(String::from("HOLIDAY.BMP")),
             clouds: Some(String::from("CLOUDS.BMP")),
         };
@@ -476,7 +476,7 @@ mod tests {
             intro: Some(String::from("WRONGINTRO.SCR")),
             walk_objects: Some(String::from("WRONGWALK.BMP")),
             shared: Some(String::from("WRONGSHARED.BMP")),
-            foam: Some(String::from("WRONGFOAM.BMP")),
+            day_overlay: Some(String::from("WRONGOVERLAY.BMP")),
             holiday: Some(String::from("WRONGHOLIDAY.BMP")),
             clouds: Some(String::from("WRONGCLOUDS.BMP")),
         };
@@ -488,7 +488,7 @@ mod tests {
         assert_eq!(names.day, vec![String::from("DAY00.SCR")]);
         assert_eq!(names.night, "NIGHT.SCR");
         assert_eq!(names.shared, "BACKGRND.BMP");
-        assert_eq!(names.foam.as_deref(), Some("MRAFT.BMP"));
+        assert_eq!(names.day_overlay.as_deref(), Some("MRAFT.BMP"));
         assert_eq!(names.holiday.as_deref(), Some("HOLIDAY.BMP"));
         assert_eq!(names.clouds.as_deref(), Some("CLOUDS.BMP"));
     }
@@ -511,7 +511,7 @@ mod tests {
             intro: Some(String::from("INTRO.SCR")),
             walk_objects: Some(String::from("JOHNWALK.BMP")),
             shared: Some(String::from("BACKGRND.BMP")),
-            foam: Some(String::from("MRAFT.BMP")),
+            day_overlay: Some(String::from("MRAFT.BMP")),
             holiday: None,
             clouds: Some(String::from("CLOUDS.BMP")),
         };

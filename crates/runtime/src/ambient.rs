@@ -1,6 +1,6 @@
 //! Ambient scene engine: composes the backdrop (solid or movie) and
 //! animates the living layers on top of it — waves, drifters, animated
-//! props, foam, and holiday overlays.
+//! props, the day overlay (shore foam), and holiday overlays.
 
 use alloc::string::String;
 
@@ -18,8 +18,9 @@ use crate::rng::Rng;
 use crate::settings::Settings;
 use crate::time::Master;
 use antics_assets::tables::{
-    AmbientTables, SCENERY_ACTION_REFRESH, SCENERY_FLAG_BOUND, SCENERY_FLAG_WATERLINE,
-    SCENERY_GATE_LINE, SCENERY_MODE_FULL, SCENERY_MODE_LIGHT, SCENERY_VARIANT_ANY,
+    decode_day_overlay_anchors, AmbientTables, PARAM_DAY_OVERLAY_ANCHORS,
+    SCENERY_ACTION_REFRESH, SCENERY_FLAG_BOUND, SCENERY_FLAG_WATERLINE, SCENERY_GATE_LINE,
+    SCENERY_MODE_FULL, SCENERY_MODE_LIGHT, SCENERY_VARIANT_ANY,
 };
 
 pub const WAVE_SLOTS: usize = 30;
@@ -48,7 +49,7 @@ pub struct SceneModes {
     /// `None` means the variant is coin-flipped on the next build.
     pub layout_variant: Option<u8>,
     pub gag_fx: bool,
-    pub foam_suppressed: bool,
+    pub day_overlay_suppressed: bool,
     pub holiday_enabled: bool,
     /// Bitmask restricting prop placement zones; 0xFFFF means unset.
     pub placement_mask: u16,
@@ -60,7 +61,7 @@ impl Default for SceneModes {
             scene_mode: SceneMode::Default,
             layout_variant: None,
             gag_fx: false,
-            foam_suppressed: false,
+            day_overlay_suppressed: false,
             holiday_enabled: true,
             placement_mask: 0xFFFF,
         }
@@ -71,13 +72,13 @@ impl Default for SceneModes {
 #[derive(Clone, Debug)]
 pub struct AmbientAssets {
     pub shared: BitmapSet,
-    pub foam: Option<BitmapSet>,
+    pub day_overlay: Option<BitmapSet>,
     pub holiday: Option<BitmapSet>,
 }
 
 impl AmbientAssets {
-    /// Loads the shared and foam sets; the foam set is absent when the pack
-    /// declares no foam bitmap, and the holiday set is loaded only when a
+    /// Loads the shared and day-overlay sets; the day-overlay set is absent when the pack
+    /// declares no day-overlay bitmap, and the holiday set is loaded only when a
     /// holiday is active, its absence tolerated.
     pub fn load(
         source: &dyn AssetSource,
@@ -85,7 +86,7 @@ impl AmbientAssets {
         holiday_active: bool,
     ) -> Result<Self, Error> {
         let shared = crate::resource::load_bitmap(source, &names.shared)?;
-        let foam = match &names.foam {
+        let day_overlay = match &names.day_overlay {
             Some(name) => Some(crate::resource::load_bitmap(source, name)?),
             None => None,
         };
@@ -99,7 +100,7 @@ impl AmbientAssets {
         };
         Ok(Self {
             shared,
-            foam,
+            day_overlay,
             holiday,
         })
     }
@@ -147,7 +148,7 @@ pub struct SceneLayout {
     pub panorama_origin: (i32, i32),
     pub wave_count: u8,
     pub drifter_count: u8,
-    pub foam_level: u8,
+    pub day_overlay_level: u8,
 }
 
 /// Result of a scene build; the first call only preloads assets.
@@ -171,7 +172,7 @@ pub struct Ambient {
     pub modes: SceneModes,
     pub scene_origin: (i32, i32),
     pub panorama_origin: (i32, i32),
-    pub foam_level: u8,
+    pub day_overlay_level: u8,
     pub wave_count: u8,
     pub drifter_count: u8,
     pub wind: i8,
@@ -207,8 +208,8 @@ fn wave_activity_counter() -> u16 {
     0
 }
 
-/// Foam level (1..=5) for a story day, clamped.
-fn foam_level_for_day(story_day: u8) -> u8 {
+/// Day-overlay level (1..=5) for a story day, clamped.
+fn day_overlay_level_for_day(story_day: u8) -> u8 {
     let raw = story_day.saturating_sub(1);
     if raw < 1 {
         1
@@ -415,7 +416,7 @@ impl Ambient {
             modes: SceneModes::default(),
             scene_origin: (0, 0),
             panorama_origin: (0, 0),
-            foam_level: 0,
+            day_overlay_level: 0,
             wave_count: 0,
             drifter_count: 0,
             wind: 0,
@@ -472,7 +473,7 @@ impl Ambient {
             self.modes.layout_variant = Some(0);
         }
         if flags & 0x4000 != 0 {
-            self.modes.foam_suppressed = true;
+            self.modes.day_overlay_suppressed = true;
         }
         if flags & 0x0010 != 0 {
             self.modes.holiday_enabled = false;
@@ -796,7 +797,7 @@ impl Ambient {
         };
 
         if self.modes.scene_mode != SceneMode::Indoor {
-            self.foam_pass_inner(
+            self.day_overlay_pass_inner(
                 assets,
                 render,
                 Some(settings),
@@ -882,7 +883,7 @@ impl Ambient {
             self.wave_pass_inner(assets, render, rng, master)?;
             self.drifter_pass_inner(assets, render, rng)?;
             self.prop_pass_inner(assets, render, master, true, BufferId::Shown)?;
-            self.foam_pass_inner(assets, render, None, false, true, BufferId::Shown)?;
+            self.day_overlay_pass_inner(assets, render, None, false, true, BufferId::Shown)?;
             self.holiday_pass_inner(assets, render, true)?;
         }
 
@@ -893,13 +894,13 @@ impl Ambient {
             panorama_origin: self.panorama_origin,
             wave_count: self.wave_count,
             drifter_count: self.drifter_count,
-            foam_level: self.foam_level,
+            day_overlay_level: self.day_overlay_level,
         };
         self.last_layout = Some(layout.clone());
         Ok(SceneBuildOutcome::Built(layout))
     }
 
-    /// Runs the per-tick wave/prop/foam chain. The holiday overlay is
+    /// Runs the per-tick wave/prop/day-overlay chain. The holiday overlay is
     /// drawn separately so the director can place it after the wipe
     /// sprite.
     pub fn tick(
@@ -931,12 +932,12 @@ impl Ambient {
         self.wave_pass_inner(assets, render, rng, master)?;
         if !self.modes.gag_fx {
             self.prop_pass_inner(assets, render, master, false, BufferId::Shown)?;
-            self.foam_pass_inner(assets, render, None, false, false, BufferId::Shown)?;
+            self.day_overlay_pass_inner(assets, render, None, false, false, BufferId::Shown)?;
         }
         Ok(())
     }
 
-    /// Forces a full redraw of waves, drifters, props, and foam,
+    /// Forces a full redraw of waves, drifters, props, and the day overlay,
     /// ignoring coverage gating.
     pub fn forced_pass(
         &mut self,
@@ -966,7 +967,7 @@ impl Ambient {
         self.wave_pass_inner(assets, render, rng, master)?;
         self.drifter_pass_inner(assets, render, rng)?;
         self.prop_pass_inner(assets, render, master, true, BufferId::Shown)?;
-        self.foam_pass_inner(assets, render, None, false, true, BufferId::Shown)?;
+        self.day_overlay_pass_inner(assets, render, None, false, true, BufferId::Shown)?;
         Ok(())
     }
 
@@ -1444,8 +1445,8 @@ impl Ambient {
         Ok(())
     }
 
-    /// Draws the foam band at the level derived from the story day.
-    pub fn foam_pass(
+    /// Draws the day overlay (the shore-foam band in the shipped pack) at the level derived from the story day.
+    pub fn day_overlay_pass(
         &mut self,
         render: &mut Render,
         settings: &Settings,
@@ -1457,7 +1458,7 @@ impl Ambient {
         let Some(assets) = self.assets.take() else {
             return Ok(());
         };
-        let result = self.foam_pass_inner(
+        let result = self.day_overlay_pass_inner(
             &assets,
             render,
             if forced { Some(settings) } else { None },
@@ -1469,7 +1470,20 @@ impl Ambient {
         result
     }
 
-    fn foam_pass_inner(
+    /// The day-driven overlay anchors: the shipped pack's shore-foam
+    /// band, two scene-relative points (one per layout variant). Packs
+    /// without the parameter run without the overlay.
+    fn day_overlay_anchors(tables: &AmbientTables) -> Option<[(i32, i32); 2]> {
+        let payload = tables
+            .params
+            .iter()
+            .find_map(|(key, payload)| {
+                (*key == PARAM_DAY_OVERLAY_ANCHORS).then_some(payload.as_slice())
+            })?;
+        decode_day_overlay_anchors(payload).ok()
+    }
+
+    fn day_overlay_pass_inner(
         &mut self,
         assets: &AmbientAssets,
         render: &mut Render,
@@ -1479,25 +1493,25 @@ impl Ambient {
         dest: BufferId,
     ) -> Result<(), Error> {
         if let Some(settings) = settings {
-            self.foam_level = foam_level_for_day(settings.num_days);
+            self.day_overlay_level = day_overlay_level_for_day(settings.num_days);
         }
-        if self.modes.foam_suppressed {
+        if self.modes.day_overlay_suppressed {
             return Ok(());
         }
-        if self.foam_level == 0 {
+        if self.day_overlay_level == 0 {
             return Ok(());
         }
-        let Some(foam) = assets.foam.as_ref() else {
+        let Some(overlay) = assets.day_overlay.as_ref() else {
             return Ok(());
         };
-        let Some(frame) = foam.frames.get((self.foam_level - 1) as usize) else {
+        let Some(frame) = overlay.frames.get((self.day_overlay_level - 1) as usize) else {
             return Ok(());
         };
         let variant = self.modes.layout_variant.unwrap_or(0) & 1;
-        let Some(foam) = self.tables.foam else {
+        let Some(anchors) = Self::day_overlay_anchors(&self.tables) else {
             return Ok(());
         };
-        let (dx, dy) = foam[variant as usize];
+        let (dx, dy) = anchors[variant as usize];
         let x = self.scene_origin.0 + dx;
         let y = self.scene_origin.1 + dy;
         let rect = Rect::new(x, y, frame.width as i32, frame.height as i32);
@@ -1525,7 +1539,7 @@ impl Ambient {
         result
     }
 
-    /// Runs the foam/splash detail pass over a rectangle in the given
+    /// Runs the day-overlay/splash detail pass over a rectangle in the given
     /// plane. The wipe animator uses it without the effect-mode wrapper.
     pub fn detail_at(&mut self, render: &mut Render, dest: BufferId, rect: Rect, effect: bool) {
         let Some(assets) = self.assets.take() else {
@@ -1768,10 +1782,10 @@ mod tests {
     }
 
     #[test]
-    fn foam_ships_as_an_authored_pack_section() {
+    fn day_overlay_anchors_ship_as_a_parameter() {
         assert_eq!(
-            shipped_tables().foam,
-            Some(antics_default_pack::DEFAULT_FOAM)
+            Ambient::day_overlay_anchors(&shipped_tables()),
+            Some(antics_default_pack::DEFAULT_DAY_OVERLAY_ANCHORS)
         );
     }
 
@@ -2012,6 +2026,20 @@ mod tests {
         );
 
         let mut tables = base.clone();
+        tables.set_section(
+            antics_assets::tables::TAG_PARAM,
+            antics_assets::tables::encode_params(&[(
+                antics_assets::tables::PARAM_DAY_OVERLAY_ANCHORS,
+                &[0; 4][..],
+            )]),
+        );
+        assert_eq!(
+            AmbientTables::from_tables(&tables, crate::derive::shipped_ambient_defaults()),
+            Err(antics_assets::Error::InvalidTables),
+            "a known parameter with a malformed payload is rejected"
+        );
+
+        let mut tables = base.clone();
         tables.set_section(TAG_WAVE_FRAME_TRACKS, vec![0; 23]);
         assert_eq!(
             AmbientTables::from_tables(&tables, crate::derive::shipped_ambient_defaults()),
@@ -2242,7 +2270,7 @@ mod tests {
         assert_eq!(ambient.modes.layout_variant, Some(0));
         assert_ne!(ambient.modes.placement_mask, 0xFFFF);
         ambient.apply_gag_flags(0x7000, 0x20);
-        assert!(ambient.modes.foam_suppressed);
+        assert!(ambient.modes.day_overlay_suppressed);
         assert!(ambient.modes.gag_fx);
         assert_eq!(ambient.modes.scene_mode, SceneMode::Indoor);
         assert_eq!(ambient.modes.placement_mask, 1);
@@ -2290,7 +2318,7 @@ mod tests {
     }
 
     #[test]
-    fn foam_level_maps_story_day_and_forced_draws_unconditionally() {
+    fn day_overlay_level_maps_story_day_and_forced_draws_unconditionally() {
         for &(day, expected) in &[
             (1u8, 1u8),
             (2, 1),
@@ -2300,8 +2328,8 @@ mod tests {
             (11, 5),
             (255, 5),
         ] {
-            assert_eq!(foam_level_for_day(day), expected);
-            assert!((1..=5).contains(&foam_level_for_day(day)));
+            assert_eq!(day_overlay_level_for_day(day), expected);
+            assert!((1..=5).contains(&day_overlay_level_for_day(day)));
         }
         let archive = archive();
         let mut ambient = ambient_with_archive(&archive, false);
@@ -2311,8 +2339,8 @@ mod tests {
             let mut settings = shipped_settings();
             settings.num_days = day;
             let mut render = Render::new(640, 480);
-            ambient.foam_pass(&mut render, &settings, true).unwrap();
-            assert_eq!(ambient.foam_level, expected);
+            ambient.day_overlay_pass(&mut render, &settings, true).unwrap();
+            assert_eq!(ambient.day_overlay_level, expected);
             assert_eq!(render.queue.pending(), 1);
             let mut framebuffer = Framebuffer::new(640, 480, ZERO);
             render.flush(&DEFAULT_FLUSH_ORDER, &mut framebuffer);
@@ -2321,12 +2349,12 @@ mod tests {
     }
 
     #[test]
-    fn coverage_gate_controls_props_foam_and_holiday() {
+    fn coverage_gate_controls_props_day_overlay_and_holiday() {
         let archive = archive();
         let mut ambient = ambient_with_archive(&archive, true);
         ambient.modes.layout_variant = Some(0);
         ambient.scene_origin = (0, 0);
-        ambient.foam_level = 2;
+        ambient.day_overlay_level = 2;
 
         let mut render = Render::new(640, 480);
         let mut master = Master::default();
@@ -2354,7 +2382,7 @@ mod tests {
 
         let mut render = Render::new(640, 480);
         ambient
-            .foam_pass(&mut render, &shipped_settings(), false)
+            .day_overlay_pass(&mut render, &shipped_settings(), false)
             .unwrap();
         assert_eq!(render.queue.pending(), 0);
         render
@@ -2369,7 +2397,7 @@ mod tests {
             )
             .unwrap();
         ambient
-            .foam_pass(&mut render, &shipped_settings(), false)
+            .day_overlay_pass(&mut render, &shipped_settings(), false)
             .unwrap();
         assert!(render.queue.pending() > 1);
 

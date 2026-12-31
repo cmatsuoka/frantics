@@ -9,7 +9,8 @@ use crate::Error;
 /// Manifest roles in the shipped line order: intro scene, session
 /// palette, wipe-objects bitmap, day backdrop pattern, night backdrop
 /// pattern, shared bitmap, clouds bitmap, holiday bitmap, gag pack
-/// pattern. An optional tenth line names the shore-foam bitmap.
+/// pattern. An optional tenth line names the day-overlay bitmap (the shore-foam
+/// band in the shipped pack).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub intro: Vec<u8>,
@@ -21,7 +22,7 @@ pub struct Manifest {
     pub clouds: Vec<u8>,
     pub holiday: Vec<u8>,
     pub gag: Vec<u8>,
-    pub foam: Option<Vec<u8>>,
+    pub day_overlay: Option<Vec<u8>>,
 }
 
 /// Parse the manifest payload into positional roles. A payload with fewer
@@ -31,7 +32,7 @@ pub fn manifest(payload: &[u8]) -> Result<Manifest, Error> {
     if lines.len() < 9 || lines.len() > 10 {
         return Err(Error::InvalidFormat);
     }
-    let foam = if lines.len() == 10 {
+    let day_overlay = if lines.len() == 10 {
         Some(lines[9].clone())
     } else {
         None
@@ -49,7 +50,7 @@ pub fn manifest(payload: &[u8]) -> Result<Manifest, Error> {
         clouds: next()?,
         holiday: next()?,
         gag: next()?,
-        foam,
+        day_overlay,
     })
 }
 
@@ -253,14 +254,14 @@ mod tests {
         assert_eq!(parsed.clouds, b"clouds.bmp");
         assert_eq!(parsed.holiday, b"holiday.bmp");
         assert_eq!(parsed.gag, b"*.ads");
-        assert_eq!(parsed.foam, None);
+        assert_eq!(parsed.day_overlay, None);
     }
 
     #[test]
-    fn manifest_accepts_an_optional_foam_line() {
+    fn manifest_accepts_an_optional_day_overlay_line() {
         let payload = b"intro.scr\r\njohncast.pal\r\njohnwalk.bmp\r\nocean*.scr\r\nnight*.scr\r\nbackgrnd.bmp\r\nclouds.bmp\r\nholiday.bmp\r\n*.ads\r\nmraft.bmp\r\n";
         let parsed = manifest(payload).unwrap();
-        assert_eq!(parsed.foam, Some(b"mraft.bmp".to_vec()));
+        assert_eq!(parsed.day_overlay, Some(b"mraft.bmp".to_vec()));
     }
 
     #[test]

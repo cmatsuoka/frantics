@@ -4,7 +4,7 @@
 //! `ATBL` wire image they encode to through the shared
 //! `antics-assets::tables` codecs (a test pins the two together). The blob
 //! carries only the authored content: show design, wipe art, holiday
-//! anchors, scenery program, foam anchors, and file names. Sections the
+//! anchors, scenery program, day-overlay anchors, and file names. Sections the
 //! runtime generates at init (transition ranking, scene wipe ids, wave
 //! tracks, props, wave zones, spawn mechanics) are not shipped here; the
 //! palette and gray ramp come from the pack's `PAL` asset plus the engine
@@ -29,11 +29,12 @@ use antics_assets::tables::{
 use alloc::string::String;
 #[cfg(test)]
 use antics_assets::tables::{
-    encode_file_names, encode_foam, encode_holiday_anchors, encode_option_lists, encode_recipes,
-    encode_scenery, encode_wipe_params, encode_wipe_rows, FileNames, Scenery, TAG_DEFAULT_PALETTE,
-    TAG_FILE_NAMES, TAG_FOAM, TAG_GRAY_RAMP, TAG_HOLIDAY_RECTS, TAG_OPTION_LISTS, TAG_PROPS,
-    TAG_RECIPE_POOL, TAG_SCENE_WIPE_IDS, TAG_SCENERY, TAG_STING_SOUND, TAG_TRANSITION_MATRIX,
-    TAG_WAVE_FRAME_TRACKS, TAG_WAVE_ZONES, TAG_WIPE_PARAMS, TAG_WIPE_ROWS,
+    encode_day_overlay_anchors, encode_file_names, encode_holiday_anchors, encode_option_lists,
+    encode_params, encode_recipes, encode_scenery, encode_wipe_params, encode_wipe_rows,
+    FileNames, Scenery, PARAM_DAY_OVERLAY_ANCHORS, TAG_DEFAULT_PALETTE, TAG_FILE_NAMES,
+    TAG_GRAY_RAMP, TAG_HOLIDAY_RECTS, TAG_OPTION_LISTS, TAG_PARAM, TAG_PROPS, TAG_RECIPE_POOL,
+    TAG_SCENE_WIPE_IDS, TAG_SCENERY, TAG_STING_SOUND, TAG_TRANSITION_MATRIX, TAG_WAVE_FRAME_TRACKS,
+    TAG_WAVE_ZONES, TAG_WIPE_PARAMS, TAG_WIPE_ROWS,
 };
 
 /// Shipped default playlist recipes: one selectable record per row. Every id
@@ -959,8 +960,9 @@ pub const DEFAULT_SCENERY_OPS: [SceneryOp; 14] = [
     SceneryOp { variant: SCENERY_VARIANT_ANY, modes: SCENERY_MODE_FULL, action: SCENERY_ACTION_DRAW, id: 0x0E, gate_kind: SCENERY_GATE_FULL, flags: 0, dx: 0x18D, dy: 0x117, w: 0x68, h: 0x26 },
 ];
 
-/// Foam band anchor per layout variant (scene-relative).
-pub const DEFAULT_FOAM: [(i32, i32); 2] = [(0x201, 0x10A), (0x212, 0x119)];
+/// Shipped pack's day-overlay anchors (its shore-foam band), one
+/// `(dx, dy)` pair per layout variant.
+pub const DEFAULT_DAY_OVERLAY_ANCHORS: [(i32, i32); 2] = [(0x201, 0x10A), (0x212, 0x119)];
 /// Big-wave (type 0) spawn region and its two avoided scenery rects.
 pub const DEFAULT_WAVE_TYPE0: SpawnRegion = SpawnRegion { base_x: 0, base_y: 0xD6, jitter_x: 0x280, jitter_y: 0x23 };
 pub const DEFAULT_WAVE_TYPE0_ANCHORS: [WaveZone; 2] = [
@@ -1002,7 +1004,11 @@ fn tables_from_constants() -> Tables {
         TAG_HOLIDAY_RECTS,
         encode_holiday_anchors(&DEFAULT_HOLIDAY_ANCHORS),
     );
-    tables.set_section(TAG_FOAM, encode_foam(&DEFAULT_FOAM));
+    let overlay_anchors = encode_day_overlay_anchors(&DEFAULT_DAY_OVERLAY_ANCHORS);
+    tables.set_section(
+        TAG_PARAM,
+        encode_params(&[(PARAM_DAY_OVERLAY_ANCHORS, overlay_anchors.as_slice())]),
+    );
     tables.set_section(
         TAG_SCENERY,
         encode_scenery(&Scenery {
@@ -1016,7 +1022,7 @@ fn tables_from_constants() -> Tables {
         intro: Some(String::from("INTRO.SCR")),
         walk_objects: Some(String::from("JOHNWALK.BMP")),
         shared: Some(String::from("BACKGRND.BMP")),
-        foam: Some(String::from("MRAFT.BMP")),
+        day_overlay: Some(String::from("MRAFT.BMP")),
         holiday: Some(String::from("HOLIDAY.BMP")),
         clouds: Some(String::from("CLOUDS.BMP")),
     };
@@ -1047,7 +1053,11 @@ mod tests {
         assert_eq!(tables.section(TAG_WIPE_PARAMS).unwrap().len(), 35 * 3);
         assert!(tables.section(TAG_WIPE_ROWS).unwrap().len() > 2);
         assert_eq!(tables.section(TAG_HOLIDAY_RECTS).unwrap().len(), 4 * 10);
-        assert_eq!(tables.section(TAG_FOAM).unwrap().len(), 16);
+        let params =
+            antics_assets::tables::parse_params(tables.section(TAG_PARAM).unwrap()).unwrap();
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].0, PARAM_DAY_OVERLAY_ANCHORS);
+        assert_eq!(params[0].1.len(), 16);
         let scenery = antics_assets::tables::parse_scenery(tables.section(TAG_SCENERY).unwrap())
             .unwrap();
         assert_eq!(scenery.ops.len(), 14);
@@ -1058,7 +1068,7 @@ mod tests {
         assert_eq!(names.intro.as_deref(), Some("INTRO.SCR"));
         assert_eq!(names.walk_objects.as_deref(), Some("JOHNWALK.BMP"));
         assert_eq!(names.shared.as_deref(), Some("BACKGRND.BMP"));
-        assert_eq!(names.foam.as_deref(), Some("MRAFT.BMP"));
+        assert_eq!(names.day_overlay.as_deref(), Some("MRAFT.BMP"));
         assert_eq!(names.holiday.as_deref(), Some("HOLIDAY.BMP"));
         assert_eq!(names.clouds.as_deref(), Some("CLOUDS.BMP"));
         for tag in [

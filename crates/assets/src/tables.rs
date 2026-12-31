@@ -41,7 +41,14 @@ pub const TAG_STING_SOUND: [u8; 4] = *b"STIN";
 pub const TAG_PROPS: [u8; 4] = *b"PROP";
 pub const TAG_WAVE_ZONES: [u8; 4] = *b"WZON";
 pub const TAG_SCENERY: [u8; 4] = *b"SCNY";
-pub const TAG_FOAM: [u8; 4] = *b"FOAM";
+pub const TAG_PARAM: [u8; 4] = *b"PARM";
+
+/// Engine-convention parameter key: the day-driven overlay anchors — two
+/// scene-relative `(dx, dy)` i32 pairs, one per layout variant. The
+/// shipped pack uses it for its shore-foam band; a pack without that
+/// feature omits the key, and packs may carry unknown keys for features
+/// this engine version does not know.
+pub const PARAM_DAY_OVERLAY_ANCHORS: u16 = 1;
 
 /// One tagged payload inside a table container.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -737,14 +744,14 @@ pub fn encode_wave_tracks(tracks: &WaveFrameTracks) -> Vec<u8> {
 
 /// Engine-convention asset names (the `FILR` section): fixed slots in
 /// order — session palette, intro scene, wipe-objects bitmap, shared
-/// backdrop, foam, holiday sprites, clouds. An absent slot carries no name.
+/// backdrop, day overlay, holiday sprites, clouds. An absent slot carries no name.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileNames {
     pub palette: Option<String>,
     pub intro: Option<String>,
     pub walk_objects: Option<String>,
     pub shared: Option<String>,
-    pub foam: Option<String>,
+    pub day_overlay: Option<String>,
     pub holiday: Option<String>,
     pub clouds: Option<String>,
 }
@@ -775,7 +782,7 @@ pub fn parse_file_names(section: &[u8]) -> Result<FileNames, Error> {
         intro: names[1].take(),
         walk_objects: names[2].take(),
         shared: names[3].take(),
-        foam: names[4].take(),
+        day_overlay: names[4].take(),
         holiday: names[5].take(),
         clouds: names[6].take(),
     })
@@ -791,7 +798,7 @@ pub fn encode_file_names(names: &FileNames) -> Result<Vec<u8>, Error> {
         &names.intro,
         &names.walk_objects,
         &names.shared,
-        &names.foam,
+        &names.day_overlay,
         &names.holiday,
         &names.clouds,
     ];
@@ -1116,11 +1123,50 @@ pub struct SpawnLayout {
     pub drifter: Option<DrifterSpawn>,
 }
 
-/// Encodes the foam section: one (dx, dy) anchor pair per layout
-/// variant. Foam placement is authored pack content — shore positions
-/// on this pack's artwork — so packs without shore art omit the section
-/// and run without foam.
-pub fn encode_foam(anchors: &[(i32, i32); 2]) -> Vec<u8> {
+/// Encodes engine-convention parameters: a count byte, then one
+/// `(key u16, length u16, payload)` record per parameter. Counts beyond
+/// u8 and payload lengths beyond u16 wrap on encode and fail on reload;
+/// shipped and edited packs stay well within both.
+pub fn encode_params(params: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(params.len() as u8);
+    for &(key, payload) in params {
+        out.extend_from_slice(&key.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+    out
+}
+
+/// Decodes the parameter section. Duplicate keys, truncated records, and
+/// trailing bytes are invalid.
+pub fn parse_params(section: &[u8]) -> Result<Vec<(u16, Vec<u8>)>, Error> {
+    let count = *section.first().ok_or(Error::InvalidTables)? as usize;
+    let mut cursor = 1usize;
+    let mut params: Vec<(u16, Vec<u8>)> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let header_end = cursor.checked_add(4).ok_or(Error::InvalidTables)?;
+        let header = section.get(cursor..header_end).ok_or(Error::InvalidTables)?;
+        let key = u16::from_le_bytes([header[0], header[1]]);
+        let len = u16::from_le_bytes([header[2], header[3]]) as usize;
+        let payload_end = header_end.checked_add(len).ok_or(Error::InvalidTables)?;
+        let payload = section
+            .get(header_end..payload_end)
+            .ok_or(Error::InvalidTables)?;
+        if params.iter().any(|(existing, _)| *existing == key) {
+            return Err(Error::InvalidTables);
+        }
+        params.push((key, payload.to_vec()));
+        cursor = payload_end;
+    }
+    if cursor != section.len() {
+        return Err(Error::InvalidTables);
+    }
+    Ok(params)
+}
+
+/// Encodes the [`PARAM_DAY_OVERLAY_ANCHORS`] payload.
+pub fn encode_day_overlay_anchors(anchors: &[(i32, i32); 2]) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
     for &(dx, dy) in anchors {
         out.extend_from_slice(&dx.to_le_bytes());
@@ -1129,14 +1175,14 @@ pub fn encode_foam(anchors: &[(i32, i32); 2]) -> Vec<u8> {
     out
 }
 
-/// Decodes the foam section: exactly one (dx, dy) anchor pair per
-/// layout variant.
-pub fn parse_foam(section: &[u8]) -> Result<[(i32, i32); 2], Error> {
-    if section.len() != 16 {
+/// Decodes the [`PARAM_DAY_OVERLAY_ANCHORS`] payload: exactly one
+/// `(dx, dy)` pair per layout variant.
+pub fn decode_day_overlay_anchors(payload: &[u8]) -> Result<[(i32, i32); 2], Error> {
+    if payload.len() != 16 {
         return Err(Error::InvalidTables);
     }
     let word = |at: usize| {
-        i32::from_le_bytes([section[at], section[at + 1], section[at + 2], section[at + 3]])
+        i32::from_le_bytes([payload[at], payload[at + 1], payload[at + 2], payload[at + 3]])
     };
     Ok([(word(0), word(4)), (word(8), word(12))])
 }
@@ -1147,7 +1193,9 @@ pub struct AmbientTables {
     pub holiday: HolidayAnchors,
     pub wave_tracks: WaveFrameTracks,
     pub spawn: SpawnLayout,
-    pub foam: Option<[(i32, i32); 2]>,
+    /// Engine-convention parameters `(key, payload)`; unknown keys are
+    /// ignored by the runtime, and a known key's payload must be valid.
+    pub params: Vec<(u16, Vec<u8>)>,
     /// Props per layout variant; a pack with a single variant reuses its
     /// first entry for every layout.
     pub props: Vec<Vec<PropDef>>,
@@ -1259,11 +1307,12 @@ pub struct AmbientDefaults {
 }
 
 impl AmbientTables {
-    /// Decodes the holiday-anchor and foam sections (absent foam = no
-    /// foam; both present-yet-malformed = `InvalidTables`) and the
-    /// generatable sections, substituting `defaults` for any section the
-    /// blob omits; a missing default for the wave tracks is an error, and
-    /// props/zones fall back to feature-off when neither the blob nor the
+    /// Decodes the holiday-anchor section (always required) and the
+    /// parameter and generatable sections: absent parameters are fine,
+    /// a malformed present section or known-parameter payload is
+    /// `InvalidTables`, and `defaults` substitute for any section the
+    /// blob omits. A missing wave-track default is an error; props and
+    /// zones fall back to feature-off when neither the blob nor the
     /// defaults supply them. Spawn has no wire section: it always comes
     /// from `defaults`.
     pub fn from_tables(tables: &Tables, defaults: AmbientDefaults) -> Result<Self, Error> {
@@ -1288,16 +1337,23 @@ impl AmbientTables {
             Some(section) => Some(parse_scenery(section)?),
             None => None,
         };
-        let foam = match tables.section(TAG_FOAM) {
-            Some(section) => Some(parse_foam(section)?),
-            None => None,
+        let params = match tables.section(TAG_PARAM) {
+            Some(section) => parse_params(section)?,
+            None => Vec::new(),
         };
+        // Known engine-convention parameters must carry their documented
+        // payload; unknown keys are kept for forward compatibility.
+        for (key, payload) in &params {
+            if *key == PARAM_DAY_OVERLAY_ANCHORS {
+                decode_day_overlay_anchors(payload)?;
+            }
+        }
         let spawn = defaults.spawn;
         Ok(Self {
             holiday,
             wave_tracks,
             spawn,
-            foam,
+            params,
             props,
             wave_zones,
             scenery,
@@ -1478,7 +1534,7 @@ mod tests {
             intro: None,
             walk_objects: Some(String::from("W.BMP")),
             shared: Some(String::from("S.BMP")),
-            foam: None,
+            day_overlay: None,
             holiday: Some(String::from("H.BMP")),
             clouds: None,
         };
@@ -1563,13 +1619,33 @@ mod tests {
     }
 
     #[test]
-    fn foam_round_trip_and_reject_malformed_sections() {
-        let anchors = [(0x201, 0x10A), (0x212, 0x119)];
-        let encoded = encode_foam(&anchors);
-        assert_eq!(encoded.len(), 16);
-        assert_eq!(parse_foam(&encoded), Ok(anchors));
-        assert_eq!(parse_foam(&encoded[..15]), Err(Error::InvalidTables));
-        assert_eq!(parse_foam(&[0; 4]), Err(Error::InvalidTables));
+    fn params_round_trip_and_reject_malformed_sections() {
+        let payload = encode_day_overlay_anchors(&[(0x201, 0x10A), (0x212, 0x119)]);
+        let encoded = encode_params(&[
+            (PARAM_DAY_OVERLAY_ANCHORS, payload.as_slice()),
+            (7, &[1, 2][..]),
+        ]);
+        assert_eq!(
+            parse_params(&encoded),
+            Ok(vec![(PARAM_DAY_OVERLAY_ANCHORS, payload.clone()), (7, vec![1, 2])])
+        );
+        let duplicate = encode_params(&[(1, &[0][..]), (1, &[0][..])]);
+        assert_eq!(parse_params(&duplicate), Err(Error::InvalidTables));
+        assert_eq!(
+            parse_params(&encoded[..encoded.len() - 1]),
+            Err(Error::InvalidTables)
+        );
+        let mut trailing = encoded.clone();
+        trailing.push(9);
+        assert_eq!(parse_params(&trailing), Err(Error::InvalidTables));
+        assert_eq!(
+            decode_day_overlay_anchors(&payload),
+            Ok([(0x201, 0x10A), (0x212, 0x119)])
+        );
+        assert_eq!(
+            decode_day_overlay_anchors(&[0; 4]),
+            Err(Error::InvalidTables)
+        );
     }
 
     #[test]
